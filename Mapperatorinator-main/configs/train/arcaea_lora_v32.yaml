@@ -1,0 +1,122 @@
+defaults:
+  - v32
+  - _self_
+
+# Device & precision: configured for Apple Silicon MPS dev/test.
+# On NVIDIA CUDA GPUs, switch to: device: 'gpu', mixed_precision: 'bf16', attn_implementation: 'flash_attention_2', compile: true
+device: "mps"
+compile: false
+gradient_checkpointing: true
+mixed_precision: "no"
+attn_implementation: "sdpa"
+enable_lora: true
+
+pretrained_path: "OliBomby/Mapperatorinator-v32"
+pretrained_gamemode: null
+
+data:
+  dataset_type: "arcaea"
+  train_dataset_path: "${hydra:runtime.cwd}/../../workspace/data/chart_metadata.parquet"
+  test_dataset_path: "${hydra:runtime.cwd}/../../workspace/data/chart_metadata.parquet"
+  arcaea_audio_root: "${hydra:runtime.cwd}/../../dataset"
+  train_dataset_start: 0
+  train_dataset_end: 2000
+  test_dataset_start: 0
+  test_dataset_end: 200
+  tgt_seq_len: 1536
+  gamemodes: [3, 4]
+  min_difficulty: 1.0
+  max_difficulty: 13.0
+  # Arcaea extensions
+  add_arcaea_tokens: true
+  add_arcaea_diff_class_token: true
+  add_arcaea_density_token: true
+  arcaea_diff_class_dropout_prob: 0.1
+  arcaea_density_dropout_prob: 0.2
+  arcaea_emit_traces: false
+  arcaea_include_timinggroups: true
+  arcaea_exclude_april_fools: true
+  arcaea_only_playable: true
+  arcaea_time_then_type: true
+  arcaea_token_weight: 1.5
+  # Clean condition prefix for Arcaea
+  add_out_context_types: true
+  add_gamemode_token: true
+  add_style_token: false
+  add_diff_token: true
+  add_mapper_token: false
+  add_year_token: false
+  add_hitsounded_token: false
+  add_song_length_token: true
+  add_song_position_token: true
+  add_global_sv_token: false
+  add_cs_token: false
+  add_keycount_token: false
+  add_hold_note_ratio_token: false
+  add_scroll_speed_ratio_token: false
+  add_descriptors: false
+  add_sv_special_token: false
+  add_kiai_special_token: false
+  # Event representation
+  add_positions: false
+  add_distances: false
+  add_hitsounds: false
+  add_sv: false
+  add_timing: false
+  add_timing_points: true
+  add_snapping: true
+  types_first: false
+  sustain_interval: 8000
+  flip_horizontal_prob: 0.5
+  flip_vertical_prob: 0.0
+  dt_augment_prob: 0.2
+  dt_augment_range: [1.0, 1.15]
+  context_types:
+    - "in": []
+      "out": ['${context_type:timing}', '${context_type:map}']
+  context_weights: [1]
+
+dataloader:
+  num_workers: 2
+  pin_memory: false
+  drop_last: false
+  balancer_buffer_size: 0
+
+optim:
+  name: adamw
+  base_lr: 0.0002
+  base_lr_2: 0.0001
+  batch_size: 4
+  grad_acc: 4
+  total_steps: 2000
+  warmup_steps: 100
+  sustain_steps: 0
+  weight_decay: 0.01
+  lr_scheduler: cosine
+  final_cosine: 1.0e-5
+
+eval:
+  every_steps: 200
+  steps: 50
+
+checkpoint:
+  every_steps: 500
+  local_total_limit: 2
+  cleanup_wandb_cache_before_save: false
+
+logging:
+  log_with: "tensorboard"
+  every_steps: 20
+  mode: "disabled"
+
+lora:
+  r: 32
+  lora_alpha: 64
+  target_modules: ['Wq', 'Wkv', 'Wqkv', 'Wo']
+  modules_to_save: ['decoder_embedder', 'proj_out']
+  lora_dropout: 0.05
+  bias: "none"
+  init_lora_weights: true
+
+lora_metadata:
+  ckpt_subfolders: null

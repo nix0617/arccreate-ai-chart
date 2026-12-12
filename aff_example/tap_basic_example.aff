@@ -1,0 +1,8 @@
+AudioOffset:0
+-
+timing(0,100.00,4.00);
+(0,1); # 0 time, the 1st land (most left tap)
+(30000,2); # 1 time, the 1st land (most left tap)
+
+#(time, position of land, wich have 1, 2, 3, 4)
+#in beyong may have 6 land

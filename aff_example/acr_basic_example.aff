@@ -1,0 +1,8 @@
+AudioOffset:0
+-
+timing(0,100.00,4.00);
+arc(0,3000,1.50,-0.25,s,0.00,1.00,1,none,false);  #from time 0 to 3000 with right bottom boundary to left top boundary
+arc(0,3000,-0.50,1.25,so,0.00,1.00,0,none,false); #from time 0 to 3000 with left bottom boundary to right top boundary
+
+#(Start time, End time, From X-axis, To X-axis, interpolation type, From Y-axis, To Y-axis, color(0 = blue, 1 = red, 2 = green, effect, is trace)
+#the boundary should (-0.50, 0) to (1.50, 1)

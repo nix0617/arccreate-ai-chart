@@ -1,0 +1,54 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# User datasets & media (never commit copyrighted audio or charts)
+dataset/
+songs/
+output/
+outputs/
+runs/
+*.ogg
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.arcproj
+*.aff
+!aff_example/*.aff
+
+# Preprocessed metadata, archives, logs, and model weights
+*.parquet
+*.zip
+*.tar.gz
+*.7z
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.pkl
+workspace/data/
+workspace/logs/
+workspace/checkpoints/
+workspace/outputs/
+workspace/references/
+Mapperatorinator-main/osuT5/logs/
+Mapperatorinator-main/osuT5/outputs/
+Mapperatorinator-main/osuT5/checkpoints/
+wandb/
+tensorboard_logs/

@@ -1,0 +1,28 @@
+# Install PyTorch & torchaudio matching your CUDA / MPS / CPU runtime first:
+#   Windows/Linux CUDA 12.4: pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+#   Windows/Linux CUDA 12.8 (RTX 50-series): pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+#   Google Colab: keep preinstalled PyTorch & torchaudio
+
+transformers==4.57.3
+peft==0.18.1
+accelerate==1.12.0
+hydra-core==1.3.2
+datasets==4.8.3
+omegaconf
+PyYAML>=6.0
+numpy
+scipy
+pandas
+pyarrow
+soundfile
+librosa
+nnAudio==0.3.4
+einops
+tqdm
+tensorboard
+pydub
+mido
+audioop-lts; python_version>='3.13'
+huggingface-hub>=0.36.0
+pytest
+slider @ git+https://github.com/OliBomby/slider.git

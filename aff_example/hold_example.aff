@@ -1,0 +1,6 @@
+AudioOffset:0
+-
+timing(0,100.00,4.00);
+hold(0,3000,3); #this mean that the hold from 3nd land from time 0 to times 3000
+
+#hold(start time, end time, land position)

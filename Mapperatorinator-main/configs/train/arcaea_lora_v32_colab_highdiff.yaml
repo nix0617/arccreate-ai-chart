@@ -1,0 +1,30 @@
+defaults:
+  - arcaea_lora_v32_colab
+  - _self_
+
+# Stage-2 High-Difficulty Specialist Curriculum:
+# Focuses 100% on rating >= 8.5 charts with weighted sampling toward dual arcs,
+# curved/diagonal arcs, and 16th/24th sky-ground alternations, plus exact rhythm precision.
+data:
+  min_difficulty: 8.5
+  max_difficulty: 13.0
+  arcaea_pattern_sampling: true
+  arcaea_convert_ground_arctaps: true
+  arcaea_token_weight: 1.05
+  timing_random_offset: 0
+  snapping_random_prob: 0.05
+
+optim:
+  base_lr: 0.00008
+  base_lr_2: 0.00004
+  total_steps: 1500
+  warmup_steps: 100
+  sustain_steps: 0
+
+eval:
+  every_steps: 200
+  steps: 30
+
+checkpoint:
+  every_steps: 500
+  local_total_limit: 2
