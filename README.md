@@ -237,5 +237,5 @@ python workspace/scripts/test_roundtrip.py --dataset-root dataset
 ## Credits & License
 
 - Built on **[Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)** by **OliBomby** (MIT License).
-- Targets the open community **[ArcCreate](https://github.com/Arccreate/ArcCreate)** `.aff` chart format.
+- Targets the open community **[ArcCreate](https://github.com/Arcthesia/ArcCreate)** `.aff` chart format.
 - Released under the [MIT License](LICENSE).

@@ -236,5 +236,5 @@ python workspace/scripts/test_roundtrip.py --dataset-root dataset
 ## 致謝與授權條款
 
 - 核心模型與訓練架構基於 **OliBomby** 的開源專案 **[Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)**（MIT License）。
-- 譜面輸出格式支援開源社群專案 **[ArcCreate](https://github.com/Arccreate/ArcCreate)** `.aff` 規格。
+- 譜面輸出格式支援開源社群專案 **[ArcCreate](https://github.com/Arcthesia/ArcCreate)** `.aff` 規格。
 - 本專案採用 [MIT License](LICENSE) 釋出。
