@@ -3,7 +3,7 @@
 **English** | [繁體中文](README_zh.md)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/nix0617/arccreate-ai-chart/blob/main/colab/arccreate_ai_chart_en.ipynb)
-[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Demo%20Video-red?logo=youtube&logoColor=white)](https://youtu.be/IZ-NMsnKlSY)
+[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Demo%20Video-red?logo=youtube&logoColor=white)](https://youtu.be/0zY2fLKHCvc)
 
 An open-source AI chart generation and LoRA fine-tuning pipeline for the **ArcCreate (`.aff`)** rhythm game chart format, built on top of [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) (`OliBomby/Mapperatorinator-v32`, MIT License).
 
@@ -18,9 +18,9 @@ An open-source AI chart generation and LoRA fine-tuning pipeline for the **ArcCr
 
 ## Demo Video
 
-[![ArcCreate AI Chart Generator Demo](https://img.youtube.com/vi/IZ-NMsnKlSY/hqdefault.jpg)](https://youtu.be/IZ-NMsnKlSY)
+[![ArcCreate AI Chart Generator Demo](https://img.youtube.com/vi/0zY2fLKHCvc/hqdefault.jpg)](https://youtu.be/0zY2fLKHCvc)
 
-> Click the thumbnail above or watch directly on YouTube: [https://youtu.be/IZ-NMsnKlSY](https://youtu.be/IZ-NMsnKlSY)
+> Click the thumbnail above or watch directly on YouTube: [https://youtu.be/0zY2fLKHCvc](https://youtu.be/0zY2fLKHCvc)
 
 ---
 

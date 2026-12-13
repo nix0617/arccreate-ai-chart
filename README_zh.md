@@ -3,7 +3,7 @@
 [English](README.md) | **繁體中文**
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/nix0617/arccreate-ai-chart/blob/main/colab/arccreate_ai_chart_zh.ipynb)
-[![YouTube 示範影片](https://img.shields.io/badge/YouTube-Demo%20%E7%A4%BA%E7%AF%84%E5%BD%B1%E7%89%87-red?logo=youtube&logoColor=white)](https://youtu.be/IZ-NMsnKlSY)
+[![YouTube 示範影片](https://img.shields.io/badge/YouTube-Demo%20%E7%A4%BA%E7%AF%84%E5%BD%B1%E7%89%87-red?logo=youtube&logoColor=white)](https://youtu.be/0zY2fLKHCvc)
 
 基於 [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)（`OliBomby/Mapperatorinator-v32`，MIT 授權）擴展的 **ArcCreate（`.aff` 格式）** AI 自動寫譜與 LoRA 微調專案。支援 **Google Colab (T4 / L4 / A100)** 與 **本機 NVIDIA CUDA GPU（Windows / Linux / WSL2）** 及 Apple Silicon (MPS)。
 
@@ -18,9 +18,9 @@
 
 ## 示範影片 (Demo Video)
 
-[![ArcCreate AI 譜面生成器示範影片](https://img.youtube.com/vi/IZ-NMsnKlSY/hqdefault.jpg)](https://youtu.be/IZ-NMsnKlSY)
+[![ArcCreate AI 譜面生成器示範影片](https://img.youtube.com/vi/0zY2fLKHCvc/hqdefault.jpg)](https://youtu.be/0zY2fLKHCvc)
 
-> 點擊上方縮圖，或直接前往 YouTube 觀看：[https://youtu.be/IZ-NMsnKlSY](https://youtu.be/IZ-NMsnKlSY)
+> 點擊上方縮圖，或直接前往 YouTube 觀看：[https://youtu.be/0zY2fLKHCvc](https://youtu.be/0zY2fLKHCvc)
 
 ---
 
