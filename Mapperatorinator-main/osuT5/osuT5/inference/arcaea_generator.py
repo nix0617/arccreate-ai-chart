@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ from ..dataset.aff_parser import (
     AffHeader,
     AffParser,
     TimingEvent,
+    _arc_tick_count,
 )
 from ..dataset.data_utils import get_song_length, load_audio_file, update_event_times
 from ..event import ContextType, Event, EventType
@@ -156,9 +158,12 @@ class ArcaeaGenerationConfig:
     top_p: float = 0.95
     lookback: float = 0.2
     lookahead: float = 0.0
-    max_new_tokens_per_window: int = 1800
+    max_new_tokens_per_window: int = 1600
     max_windows: Optional[int] = None
     window_samples: int = 1
+    adaptive_window_samples: bool = True
+    adaptive_score_threshold: float = 0.75
+    closed_loop_combo: bool = True
     energy_guidance: bool = True
     auto_beat_phase: bool = True
     pattern_tags: tuple[str, ...] = ()
@@ -172,6 +177,7 @@ class ArcaeaGenerationConfig:
     trill_bias: float = 0.0
     burst_cap_bonus: int = 0
     reference_profile: Optional[object] = None
+    timeline: tuple = ()
     seed: Optional[int] = 42
 
 
@@ -433,6 +439,9 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
         oob_arc_bias: float = 0.0,
         trill_bias: float = 0.0,
         burst_cap_bonus: int = 0,
+        frame_time_ms: float = 0.0,
+        timeline: tuple = (),
+        combo_pressure: float = 0.0,
     ) -> None:
         self.tokenizer = tokenizer
         self.tap_bias = float(tap_bias)
@@ -466,6 +475,9 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
         self.oob_arc_bias = float(oob_arc_bias)
         self.trill_bias = float(trill_bias)
         self.burst_cap_bonus = int(burst_cap_bonus)
+        self.frame_time_ms = float(frame_time_ms)
+        self.timeline = tuple(timeline) if timeline else ()
+        self.combo_pressure = float(np.clip(combo_pressure, -0.75, 0.85))
 
         self.map_sos_id = tokenizer.context_sos.get(ContextType.MAP, tokenizer.sos_id)
         self.map_eos_id = tokenizer.context_eos.get(ContextType.MAP, tokenizer.eos_id)
@@ -790,6 +802,15 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
         idx = min(len(self.window_energy_profile) - 1, max(0, int(t_ms // self.energy_step_ms)))
         return float(self.window_energy_profile[idx])
 
+    def _segment_at(self, rel_time_ms: int):
+        if not self.timeline:
+            return None
+        abs_ms = self.frame_time_ms + float(rel_time_ms)
+        for seg in self.timeline:
+            if seg.start_ms <= abs_ms < seg.end_ms:
+                return seg
+        return None
+
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor) -> torch.FloatTensor:
         if self.arc_start_id is None or self.arc_end_id is None or self.color_start is None:
             return scores
@@ -867,6 +888,57 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                 solo_arc_idle_ms = max(0, cur_time_ms - idle_ref)
 
             cur_energy = self._energy_at(cur_time_ms)
+            seg = self._segment_at(cur_time_ms)
+            if seg is not None:
+                eff_tap_bias = float(seg.tap_bias)
+                eff_arctap_bias = float(seg.arctap_bias)
+                eff_arc_bias = float(seg.arc_bias)
+                eff_dual_arc_bias = float(seg.dual_arc_bias)
+                eff_curve_arc_bias = float(seg.curve_arc_bias)
+                eff_max_arc_streak_ms = seg.max_arc_streak_ms
+                eff_forbid_fast_jack_ms = int(seg.forbid_fast_jack_ms)
+                eff_cross_hand_bias = float(seg.cross_hand_bias)
+                eff_jack_16th_bias = float(seg.jack_16th_bias)
+                eff_sky_ground_alt_bias = float(seg.sky_ground_alt_bias)
+                eff_chord_bias = float(seg.chord_bias)
+                eff_hold_bias = float(seg.hold_bias)
+                eff_slam_bias = float(seg.slam_bias)
+                eff_oob_arc_bias = float(seg.oob_arc_bias)
+                eff_trill_bias = float(seg.trill_bias)
+                eff_burst_cap_bonus = int(seg.burst_cap_bonus)
+                eff_target_atk_nps = (
+                    self.target_attack_nps * float(seg.density_scale)
+                    if self.target_attack_nps is not None
+                    else None
+                )
+            else:
+                eff_tap_bias = self.tap_bias
+                eff_arctap_bias = self.arctap_bias
+                eff_arc_bias = self.arc_bias
+                eff_dual_arc_bias = self.dual_arc_bias
+                eff_curve_arc_bias = self.curve_arc_bias
+                eff_max_arc_streak_ms = self.max_arc_streak_ms
+                eff_forbid_fast_jack_ms = self.forbid_fast_jack_ms
+                eff_cross_hand_bias = self.cross_hand_bias
+                eff_jack_16th_bias = self.jack_16th_bias
+                eff_sky_ground_alt_bias = self.sky_ground_alt_bias
+                eff_chord_bias = self.chord_bias
+                eff_hold_bias = self.hold_bias
+                eff_slam_bias = self.slam_bias
+                eff_oob_arc_bias = self.oob_arc_bias
+                eff_trill_bias = self.trill_bias
+                eff_burst_cap_bonus = self.burst_cap_bonus
+                eff_target_atk_nps = self.target_attack_nps
+
+            # Closed-loop combo pressure gently nudges attack rate & burst ceiling across windows to hit target_combo
+            if self.combo_pressure != 0.0:
+                if self.combo_pressure > 0.08:
+                    eff_tap_bias += 0.45 * self.combo_pressure
+                    eff_arctap_bias += 0.30 * self.combo_pressure
+                    eff_burst_cap_bonus += int(round(6.0 * self.combo_pressure))
+                elif self.combo_pressure < -0.08:
+                    eff_tap_bias += 0.40 * self.combo_pressure
+                    eff_arctap_bias += 0.25 * self.combo_pressure
 
             if last_tid == self.arc_start_id:
                 allowed = [self.color_start + c for c in (0, 1) if c not in open_colors and self.color_start + c < self.color_end]
@@ -959,13 +1031,13 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
             ):
                 blocked_lanes = set(open_holds.keys())
                 if (
-                    self.forbid_fast_jack_ms > 0
+                    eff_forbid_fast_jack_ms > 0
                     and last_tap is not None
-                    and 15 < (cur_time_ms - last_tap[1]) <= self.forbid_fast_jack_ms
+                    and 15 < (cur_time_ms - last_tap[1]) <= eff_forbid_fast_jack_ms
                 ):
                     blocked_lanes.add(last_tap[0])
                 elif (
-                    self.jack_16th_bias > 0.0
+                    eff_jack_16th_bias > 0.0
                     and last_tap is not None
                     and 15 < (cur_time_ms - last_tap[1]) <= 115
                     and st.same_lane_streak >= 3
@@ -991,17 +1063,17 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                         _safe_mask_tokens(processed[b], busy_ids, check_ids=free_ids)
                 # Pattern biases on tap lane selection (16th stacks or alternating trills)
                 if last_tap is not None and 15 < (cur_time_ms - last_tap[1]) <= 115:
-                    if self.jack_16th_bias > 0.0 and st.same_lane_streak < 3 and last_tap[0] not in blocked_lanes:
+                    if eff_jack_16th_bias > 0.0 and st.same_lane_streak < 3 and last_tap[0] not in blocked_lanes:
                         j_tid = self.col_start + (last_tap[0] - self.col_min_val)
                         if self.col_start <= j_tid < self.col_end:
-                            processed[b, j_tid] += self.jack_16th_bias
-                    if self.trill_bias > 0.0:
+                            processed[b, j_tid] += eff_jack_16th_bias
+                    if eff_trill_bias > 0.0:
                         opp_lanes = (3, 4) if last_tap[0] in (1, 2) else (1, 2)
                         for ln in opp_lanes:
                             if ln not in blocked_lanes:
                                 o_tid = self.col_start + (ln - self.col_min_val)
                                 if self.col_start <= o_tid < self.col_end:
-                                    processed[b, o_tid] += self.trill_bias
+                                    processed[b, o_tid] += eff_trill_bias
             elif (
                 self.arctap_id is not None
                 and last_tid == self.arctap_id
@@ -1053,19 +1125,19 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                         cont_applied = True
                 if not cont_applied and st.pending_color in (0, 1):
                     other_c = 1 - st.pending_color
-                    if self.cross_hand_bias > 0.0:
+                    if eff_cross_hand_bias > 0.0:
                         # Cross-hand pattern mode: encourage BLUE starting right / RED starting left
                         if len(open_colors) >= 2 and other_c in open_arc_pos:
                             ox = open_arc_pos[other_c][0]
                             for x_tid in range(self.x_start, self.x_end):
                                 xv = (self.x_min_val + x_tid - self.x_start) / float(self.coord_scale)
                                 if (st.pending_color == 0 and xv >= ox + 0.10) or (st.pending_color == 1 and xv <= ox - 0.10):
-                                    processed[b, x_tid] += self.cross_hand_bias
+                                    processed[b, x_tid] += eff_cross_hand_bias
                         elif len(open_colors) == 1:
                             for x_tid in range(self.x_start, self.x_end):
                                 xv = (self.x_min_val + x_tid - self.x_start) / float(self.coord_scale)
                                 if (st.pending_color == 0 and xv >= 0.65) or (st.pending_color == 1 and xv <= 0.35):
-                                    processed[b, x_tid] += self.cross_hand_bias
+                                    processed[b, x_tid] += eff_cross_hand_bias
                     elif len(open_colors) >= 2 and other_c in open_arc_pos:
                         ox = open_arc_pos[other_c][0]
                         for x_tid in range(self.x_start, self.x_end):
@@ -1077,30 +1149,30 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                             xv = (self.x_min_val + x_tid - self.x_start) / float(self.coord_scale)
                             if (st.pending_color == 0 and xv <= 0.50) or (st.pending_color == 1 and xv >= 0.50):
                                 processed[b, x_tid] += 0.35
-                if not cont_applied and self.oob_arc_bias > 0.0:
+                if not cont_applied and eff_oob_arc_bias > 0.0:
                     for x_tid in range(self.x_start, self.x_end):
                         xv = (self.x_min_val + x_tid - self.x_start) / float(self.coord_scale)
                         if (-0.26 <= xv < 0.0) or (1.0 < xv <= 1.26):
-                            processed[b, x_tid] += self.oob_arc_bias
+                            processed[b, x_tid] += eff_oob_arc_bias
             elif (
                 group_op == "arc_end"
                 and st.pending_color is not None
                 and self.x_start is not None
                 and self.color_start <= last_tid < self.color_end
-                and (self.slam_bias > 0.0 or self.cross_hand_bias > 0.0 or self.oob_arc_bias > 0.0)
+                and (eff_slam_bias > 0.0 or eff_cross_hand_bias > 0.0 or eff_oob_arc_bias > 0.0)
             ):
                 sx = st.open_arc_start_x.get(st.pending_color)
                 st_ms = st.open_arc_start_ms.get(st.pending_color)
                 is_fast_end = st_ms is not None and (cur_time_ms - st_ms) <= 180
                 for x_tid in range(self.x_start, self.x_end):
                     xv = (self.x_min_val + x_tid - self.x_start) / float(self.coord_scale)
-                    if self.slam_bias > 0.0 and is_fast_end and sx is not None and abs(xv - sx) >= 0.50:
-                        processed[b, x_tid] += self.slam_bias
-                    if self.cross_hand_bias > 0.0 and st.pending_color in (0, 1):
+                    if eff_slam_bias > 0.0 and is_fast_end and sx is not None and abs(xv - sx) >= 0.50:
+                        processed[b, x_tid] += eff_slam_bias
+                    if eff_cross_hand_bias > 0.0 and st.pending_color in (0, 1):
                         if (st.pending_color == 0 and xv >= 0.65) or (st.pending_color == 1 and xv <= 0.35):
-                            processed[b, x_tid] += 0.70 * self.cross_hand_bias
-                    if self.oob_arc_bias > 0.0 and ((-0.26 <= xv < 0.0) or (1.0 < xv <= 1.26)):
-                        processed[b, x_tid] += self.oob_arc_bias
+                            processed[b, x_tid] += 0.70 * eff_cross_hand_bias
+                    if eff_oob_arc_bias > 0.0 and ((-0.26 <= xv < 0.0) or (1.0 < xv <= 1.26)):
+                        processed[b, x_tid] += eff_oob_arc_bias
             elif (
                 group_op == "arc_start"
                 and st.pending_color is not None
@@ -1120,13 +1192,13 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                         if yv >= 0.55:
                             processed[b, y_tid] -= 2.0
             elif (
-                self.curve_arc_bias != 0.0
+                eff_curve_arc_bias != 0.0
                 and group_op == "arc_start"
                 and self.y_start is not None
                 and self.easing_start is not None
                 and self.y_start <= last_tid < self.y_end
             ):
-                processed[b, self.easing_start + 1 : self.easing_end] += self.curve_arc_bias
+                processed[b, self.easing_start + 1 : self.easing_end] += eff_curve_arc_bias
             elif (
                 self.forbid_void_arc_type
                 and group_op == "arc_start"
@@ -1216,43 +1288,43 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                     elif overdue_soft and self.hold_end_id is not None:
                         processed[b, self.hold_end_id] += 2.0
 
-                    if self.tap_bias != 0.0 and self.circle_id is not None:
-                        processed[b, self.circle_id] += self.tap_bias
-                    if self.arctap_bias != 0.0 and self.arctap_id is not None:
-                        processed[b, self.arctap_id] += self.arctap_bias
-                    if self.arc_bias != 0.0 and not both_open:
-                        processed[b, self.arc_start_id] += self.arc_bias
+                    if eff_tap_bias != 0.0 and self.circle_id is not None:
+                        processed[b, self.circle_id] += eff_tap_bias
+                    if eff_arctap_bias != 0.0 and self.arctap_id is not None:
+                        processed[b, self.arctap_id] += eff_arctap_bias
+                    if eff_arc_bias != 0.0 and not both_open:
+                        processed[b, self.arc_start_id] += eff_arc_bias
                     if st.last_hold_end_ms is not None and 0 <= (cur_time_ms - st.last_hold_end_ms) <= 75 and not both_open:
                         processed[b, self.arc_start_id] -= 1.8
-                    if self.hold_bias != 0.0 and self.hold_start_id is not None and sustained_count < 2:
-                        processed[b, self.hold_start_id] += self.hold_bias
+                    if eff_hold_bias != 0.0 and self.hold_start_id is not None and sustained_count < 2:
+                        processed[b, self.hold_start_id] += eff_hold_bias
 
                     # Pattern biases at type slot: sky-ground alternation & 2-finger chords
                     if (
-                        self.sky_ground_alt_bias > 0.0
+                        eff_sky_ground_alt_bias > 0.0
                         and st.last_instant_ms is not None
                         and 15 < (cur_time_ms - st.last_instant_ms) <= 210
                     ):
                         if st.last_instant_kind == "G" and self.arctap_id is not None:
-                            processed[b, self.arctap_id] += self.sky_ground_alt_bias
+                            processed[b, self.arctap_id] += eff_sky_ground_alt_bias
                         elif st.last_instant_kind == "S" and self.circle_id is not None:
-                            processed[b, self.circle_id] += self.sky_ground_alt_bias
-                    if self.chord_bias > 0.0 and used_fingers == 1 and instant_active == 1:
+                            processed[b, self.circle_id] += eff_sky_ground_alt_bias
+                    if eff_chord_bias > 0.0 and used_fingers == 1 and instant_active == 1:
                         if self.circle_id is not None:
-                            processed[b, self.circle_id] += self.chord_bias
+                            processed[b, self.circle_id] += eff_chord_bias
                         if self.arctap_id is not None:
-                            processed[b, self.arctap_id] += self.chord_bias
+                            processed[b, self.arctap_id] += eff_chord_bias
 
                     can_dual_arc = (
-                        self.dual_arc_bias != 0.0
+                        eff_dual_arc_bias != 0.0
                         and len(open_colors) == 1
                         and (not self.enforce_two_finger or (len(open_holds) == 0 and instant_active == 0))
                     )
                     if can_dual_arc:
-                        processed[b, self.arc_start_id] += self.dual_arc_bias
+                        processed[b, self.arc_start_id] += eff_dual_arc_bias
 
                     # Energy-adaptive arc-fatigue: break solo-arc dullness sooner during energetic sections
-                    eff_max_streak = self.max_arc_streak_ms
+                    eff_max_streak = eff_max_arc_streak_ms
                     if eff_max_streak is not None and cur_energy >= 0.60:
                         eff_max_streak = max(3500, int(round(0.55 * eff_max_streak)))
                     if eff_max_streak is not None and not open_colors and arc_streak_ms >= eff_max_streak:
@@ -1273,11 +1345,11 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                             processed[b, self.arc_start_id] += 0.30
 
                     # Audio-energy chorus density floor & quarter-note monotony breaker
-                    if self.window_energy_profile is not None and self.target_attack_nps is not None:
+                    if self.window_energy_profile is not None and eff_target_atk_nps is not None:
                         if (
                             local_atk_nps is not None
                             and cur_energy >= 0.60
-                            and local_atk_nps < 0.50 * self.target_attack_nps
+                            and local_atk_nps < 0.50 * eff_target_atk_nps
                             and len(open_colors) < 2
                         ):
                             if self.circle_id is not None:
@@ -1302,21 +1374,28 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                             processed[b, self.arc_start_id] += 0.25
 
                         is_hi11_t = self.target_rating is not None and self.target_rating >= 11.0
-                        ceil_type_mult = (1.70 if cur_energy >= 0.65 else 1.45) if is_hi11_t else (1.35 if cur_energy >= 0.65 else 1.15)
+                        cp_boost = max(0.0, self.combo_pressure)
+                        cp_trim = max(0.0, -self.combo_pressure)
+                        ceil_type_mult = (
+                            (1.70 if cur_energy >= 0.65 else 1.45)
+                            if is_hi11_t
+                            else (1.35 if cur_energy >= 0.65 else 1.15)
+                        )
+                        ceil_type_mult = max(0.85, ceil_type_mult + 0.35 * cp_boost - 0.25 * cp_trim)
                         if (
-                            is_hi11_t
+                            (is_hi11_t or cp_boost >= 0.15)
                             and local_atk_nps is not None
-                            and cur_energy >= 0.40
-                            and local_atk_nps < 0.78 * self.target_attack_nps
+                            and cur_energy >= 0.35
+                            and local_atk_nps < (0.78 + 0.12 * cp_boost) * eff_target_atk_nps
                             and len(open_colors) < 2
                         ):
                             if self.circle_id is not None:
-                                processed[b, self.circle_id] += 0.40
+                                processed[b, self.circle_id] += 0.40 + 0.35 * cp_boost
                             if self.arctap_id is not None:
-                                processed[b, self.arctap_id] += 0.40
-                        elif local_atk_nps is not None and local_atk_nps > ceil_type_mult * self.target_attack_nps:
+                                processed[b, self.arctap_id] += 0.40 + 0.25 * cp_boost
+                        elif local_atk_nps is not None and local_atk_nps > ceil_type_mult * eff_target_atk_nps:
                             if self.circle_id is not None:
-                                processed[b, self.circle_id] -= 0.45
+                                processed[b, self.circle_id] -= 0.45 + 0.35 * cp_trim
                             if not open_colors and not both_open:
                                 processed[b, self.arc_start_id] += 0.25
 
@@ -1325,13 +1404,13 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                     cur_ts_tid = self.ts_start + (cur_step - self.ts_min_val)
 
                     # Chord pattern boost: encourage adding a 2nd simultaneous note at cur_time_ms
-                    if self.chord_bias > 0.0 and used_fingers == 1 and instant_active == 1:
+                    if eff_chord_bias > 0.0 and used_fingers == 1 and instant_active == 1:
                         if self.ts_start <= cur_ts_tid < self.ts_end:
-                            processed[b, cur_ts_tid] += 0.55 * self.chord_bias
+                            processed[b, cur_ts_tid] += 0.55 * eff_chord_bias
                         if self.circle_id is not None:
-                            processed[b, self.circle_id] += 0.65 * self.chord_bias
+                            processed[b, self.circle_id] += 0.65 * eff_chord_bias
                         if self.arctap_id is not None:
-                            processed[b, self.arctap_id] += 0.65 * self.chord_bias
+                            processed[b, self.arctap_id] += 0.65 * eff_chord_bias
 
                     # One-hand rapid-jack guard while 1 hand is locked on an open Hold or Arc
                     if (
@@ -1346,38 +1425,41 @@ class ArcaeaStateLogitsProcessor(LogitsProcessor):
                             processed[b, lo_1h:hi_1h] -= 3.0
 
                     # Rating-calibrated TIME_SHIFT pacing: chorus floor, energy-aware density ceiling, and fast-burst cap
-                    if self.target_attack_nps is not None or self.target_rating is not None:
+                    if eff_target_atk_nps is not None or self.target_rating is not None:
                         is_hi11 = self.target_rating is not None and self.target_rating >= 11.0
                         if self.target_rating is not None:
                             base_cap = 5 if self.target_rating < 10.9 else (14 if self.target_rating < 11.3 else 18)
                         else:
-                            base_cap = 5 if (self.target_attack_nps or 0.0) <= 5.25 else (12 if (self.target_attack_nps or 0.0) <= 6.2 else 16)
-                        burst_cap = max(3, base_cap + self.burst_cap_bonus)
+                            base_cap = 5 if (eff_target_atk_nps or 0.0) <= 5.25 else (12 if (eff_target_atk_nps or 0.0) <= 6.2 else 16)
+                        burst_cap = max(3, base_cap + eff_burst_cap_bonus)
+                        cp_boost_ts = max(0.0, self.combo_pressure)
+                        cp_trim_ts = max(0.0, -self.combo_pressure)
                         if is_hi11:
                             ceil_mult = 1.75 if cur_energy >= 0.65 else (1.55 if cur_energy >= 0.45 else 1.35)
                         else:
                             ceil_mult = 1.40 if cur_energy >= 0.70 else (1.25 if cur_energy >= 0.50 else 1.12)
-                        floor_ratio = 0.78 if is_hi11 else 0.50
-                        floor_e = 0.40 if is_hi11 else 0.60
+                        ceil_mult = max(0.85, ceil_mult + 0.40 * cp_boost_ts - 0.25 * cp_trim_ts)
+                        floor_ratio = (0.78 if is_hi11 else 0.50) + 0.15 * cp_boost_ts
+                        floor_e = 0.35 if (is_hi11 or cp_boost_ts >= 0.15) else 0.60
                         if (
                             self.window_energy_profile is not None
-                            and self.target_attack_nps is not None
+                            and eff_target_atk_nps is not None
                             and self.beat_ms is not None
                             and local_atk_nps is not None
                             and cur_energy >= floor_e
-                            and local_atk_nps < floor_ratio * self.target_attack_nps
+                            and local_atk_nps < floor_ratio * eff_target_atk_nps
                             and len(open_colors) < 2
                         ):
-                            big_jump_steps = int(round(max(300.0, 1.20 * self.beat_ms) / MILISECONDS_PER_STEP))
+                            big_jump_steps = int(round(max(240.0, (1.20 - 0.25 * cp_boost_ts) * self.beat_ms) / MILISECONDS_PER_STEP))
                             hi_tid = min(self.ts_end, max(self.ts_start, cur_ts_tid + big_jump_steps))
                             if hi_tid < self.ts_end:
-                                processed[b, hi_tid:self.ts_end] -= 0.80 if is_hi11 else 0.55
+                                processed[b, hi_tid:self.ts_end] -= (0.80 if is_hi11 else 0.55) + 0.50 * cp_boost_ts
                         elif (
-                            self.target_attack_nps is not None
+                            eff_target_atk_nps is not None
                             and local_atk_nps is not None
-                            and local_atk_nps > ceil_mult * self.target_attack_nps
+                            and local_atk_nps > ceil_mult * eff_target_atk_nps
                         ):
-                            over_frac = (local_atk_nps - ceil_mult * self.target_attack_nps) / max(self.target_attack_nps, 1.0)
+                            over_frac = (local_atk_nps - ceil_mult * eff_target_atk_nps) / max(eff_target_atk_nps, 1.0)
                             pen = min(2.8, 1.4 + 2.5 * over_frac)
                             eff_beat = self.beat_ms if self.beat_ms is not None else 300.0
                             fast_steps = max(9, int(round((0.32 * eff_beat) / MILISECONDS_PER_STEP)))
@@ -1839,6 +1921,8 @@ class ArcaeaChartGenerator:
         target_attack_nps: Optional[float] = None,
         beat_ms: Optional[float] = None,
         active_end_rel_ms: Optional[int] = None,
+        frame_time_ms: float = 0.0,
+        combo_pressure: float = 0.0,
     ) -> list[list[int]]:
         bsz = max(1, int(batch_size))
         max_prompt_len = max(16, self.tgt_seq_len - 16)
@@ -1894,6 +1978,9 @@ class ArcaeaChartGenerator:
                     oob_arc_bias=gen_cfg.oob_arc_bias,
                     trill_bias=gen_cfg.trill_bias,
                     burst_cap_bonus=gen_cfg.burst_cap_bonus,
+                    frame_time_ms=frame_time_ms,
+                    timeline=gen_cfg.timeline,
+                    combo_pressure=combo_pressure,
                 )
             )
 
@@ -2181,7 +2268,98 @@ class ArcaeaChartGenerator:
         return timing_events, timing_event_times
 
     @staticmethod
-    def _score_window_draft(
+    def _estimate_events_combo(
+        events: list[Event],
+        timings: list[TimingEvent],
+        start_ms: float,
+        end_ms: float,
+        *,
+        initial_open_colors: Optional[set[int]] = None,
+        initial_open_holds: Optional[dict[int, int]] = None,
+        frame_time_ms: float = 0.0,
+    ) -> tuple[int, int]:
+        """Estimate exact Arcaea combo and discrete attack count inside [start_ms, end_ms) from MAP Event stream."""
+        eff_timings = timings if timings else [TimingEvent(0, 150.0, 4.0)]
+        open_arcs: dict[int, int] = {
+            c: int(round(frame_time_ms)) for c in (initial_open_colors or set())
+        }
+        open_holds: dict[int, int] = {
+            ln: int(round(frame_time_ms + rel_t)) for ln, rel_t in (initial_open_holds or {}).items()
+        }
+        combo = 0
+        attacks = 0
+        cur_t = int(round(frame_time_ms))
+        group_op: Optional[str] = None
+        pending_color: Optional[int] = None
+
+        def _add_sustained(s_t: int, e_t: int) -> None:
+            nonlocal combo
+            if e_t <= s_t:
+                return
+            cs = max(s_t, int(round(start_ms)))
+            ce = min(e_t, int(round(end_ms)))
+            if ce > cs:
+                combo += _arc_tick_count(cs, ce, eff_timings, 1.0)
+
+        for ev in events:
+            et = ev.type
+            if et == EventType.TIME_SHIFT:
+                cur_t = int(ev.value)
+                group_op = None
+                pending_color = None
+            elif et == EventType.CIRCLE:
+                group_op = "circle"
+                if start_ms - 5 <= cur_t < end_ms:
+                    combo += 1
+                    attacks += 1
+            elif et == EventType.ARCTAP:
+                group_op = "arctap"
+                if start_ms - 5 <= cur_t < end_ms:
+                    combo += 1
+                    attacks += 1
+            elif et == EventType.HOLD_NOTE:
+                group_op = "hold_start"
+            elif et == EventType.HOLD_NOTE_END:
+                group_op = "hold_end"
+            elif et == EventType.ARC_START:
+                group_op = "arc_start"
+                pending_color = None
+            elif et == EventType.ARC_END:
+                group_op = "arc_end"
+                pending_color = None
+            elif et == EventType.MANIA_COLUMN:
+                ln = int(ev.value)
+                if group_op == "hold_start":
+                    open_holds[ln] = cur_t
+                elif group_op == "hold_end":
+                    st_t = open_holds.pop(ln, None)
+                    if st_t is not None:
+                        _add_sustained(st_t, cur_t)
+                group_op = None
+            elif et == EventType.ARC_COLOR:
+                c = int(ev.value)
+                if group_op == "arc_start":
+                    open_arcs[c] = cur_t
+                    pending_color = c
+                elif group_op == "arc_end":
+                    st_t = open_arcs.pop(c, None)
+                    if st_t is not None:
+                        _add_sustained(st_t, cur_t)
+                    pending_color = c
+            elif et == EventType.ARC_TYPE:
+                if group_op == "arc_start" and pending_color is not None and int(ev.value) != 0:
+                    open_arcs.pop(pending_color, None)
+                group_op = None
+                pending_color = None
+
+        for st_t in open_arcs.values():
+            _add_sustained(st_t, int(round(end_ms)))
+        for st_t in open_holds.values():
+            _add_sustained(st_t, int(round(end_ms)))
+        return combo, attacks
+
+    @staticmethod
+    def _score_window_draft_detailed(
         decoded_events: list[Event],
         *,
         frame_time_ms: float,
@@ -2202,8 +2380,11 @@ class ArcaeaChartGenerator:
         pattern_tags: tuple[str, ...] = (),
         reference_profile: Optional[object] = None,
         target_rating: Optional[float] = None,
-    ) -> float:
-        """Score one window draft for audio-energy pacing, tight 20ms onset sync, arc continuity, and pattern/reference fit."""
+        timeline: tuple = (),
+        win_target_combo: Optional[float] = None,
+        timings: Optional[list[TimingEvent]] = None,
+    ) -> tuple[float, bool]:
+        """Score one window draft and return (score, is_clean) for adaptive resampling & best-draft selection."""
         start_eval = frame_time_ms + lb_ms
         eval_span_s = max(0.5, (win_end_ms - start_eval) / float(MILISECONDS_PER_SECOND))
 
@@ -2364,10 +2545,24 @@ class ArcaeaChartGenerator:
 
         # Dead silence window: strongly reward clean empty endings
         if win_energy < 0.06:
-            return -2.0 * (n_taps + n_arctaps + solid_arc_starts)
+            sc_sil = -2.0 * (n_taps + n_arctaps + solid_arc_starts)
+            return float(sc_sil), (n_taps + n_arctaps + solid_arc_starts) == 0
 
         win_atk_nps = n_attacks / eval_span_s
-        desired_atk = target_attack_nps * float(np.clip(0.45 + 0.85 * win_energy, 0.35, 1.35))
+        win_density_scale = 1.0
+        if timeline:
+            ov_num = 0.0
+            ov_den = 0.0
+            for tseg in timeline:
+                os_ms = max(start_eval, float(tseg.start_ms))
+                oe_ms = min(win_end_ms, float(tseg.end_ms))
+                if oe_ms > os_ms:
+                    dur_ov = oe_ms - os_ms
+                    ov_num += dur_ov * float(tseg.density_scale)
+                    ov_den += dur_ov
+            rem_ms = max(0.0, (win_end_ms - start_eval) - ov_den)
+            win_density_scale = float(np.clip((ov_num + rem_ms * 1.0) / max(1.0, ov_den + rem_ms), 0.55, 1.50))
+        desired_atk = target_attack_nps * win_density_scale * float(np.clip(0.45 + 0.85 * win_energy, 0.35, 1.35))
 
         # Dual-arc coverage inside eval span (computed over 100ms grid for speed & exactness)
         dual_arc_ms = 0
@@ -2552,6 +2747,82 @@ class ArcaeaChartGenerator:
                 if getattr(rp, "dual_arc_ratio", 0.0) >= 0.25:
                     score += 0.6 * min(1.0, dual_arc_ratio / 0.28)
 
+        # Segment-level timeline adherence bonuses (supports short e.g. 30-35s directives inside a 16s window)
+        if timeline:
+            for tseg in timeline:
+                os_ms = max(start_eval, float(tseg.start_ms))
+                oe_ms = min(win_end_ms, float(tseg.end_ms))
+                if oe_ms - os_ms < 500.0:
+                    continue
+                seg_dur_s = (oe_ms - os_ms) / float(MILISECONDS_PER_SECOND)
+                seg_taps = [tp for tp in tap_lanes if os_ms <= tp[0] < oe_ms]
+                seg_ats = [t for t in arctap_times if os_ms <= t < oe_ms]
+                seg_atk = sorted([t for t, _ in seg_taps] + seg_ats)
+                seg_exp_nps = max(0.5, target_attack_nps * float(tseg.density_scale) * float(np.clip(0.45 + 0.85 * win_energy, 0.35, 1.35)))
+                seg_nps = len(seg_atk) / seg_dur_s
+                seg_d_err = abs(seg_nps - seg_exp_nps) / seg_exp_nps
+                score -= 1.2 * max(0.0, seg_d_err - 0.25)
+
+                t_tags = set(getattr(tseg, "pattern_tags", ()))
+                if not t_tags:
+                    continue
+                seg_sg = sorted([(t, "G") for t, _ in seg_taps] + [(t, "S") for t in seg_ats], key=lambda x: x[0])
+                seg_sg_alt = sum(
+                    1
+                    for k in range(1, len(seg_sg))
+                    if seg_sg[k][1] != seg_sg[k - 1][1] and 30 <= (seg_sg[k][0] - seg_sg[k - 1][0]) <= 220
+                )
+                seg_taps.sort(key=lambda x: x[0])
+                seg_jacks = sum(
+                    1
+                    for k in range(1, len(seg_taps))
+                    if seg_taps[k][1] == seg_taps[k - 1][1] and 15 < (seg_taps[k][0] - seg_taps[k - 1][0]) <= 115
+                )
+                seg_chords = 0
+                sci = 0
+                while sci < len(seg_atk):
+                    scj = sci + 1
+                    while scj < len(seg_atk) and (seg_atk[scj] - seg_atk[sci]) <= 15:
+                        scj += 1
+                    if (scj - sci) >= 2:
+                        seg_chords += 1
+                    sci = scj
+                seg_cross = 0
+                seg_oob = 0
+                seg_slam = 0
+                for c_k in (0, 1):
+                    for s0, e0, xs0, ys0, xe0, ye0 in arc_segs[c_k]:
+                        if s0 < oe_ms and e0 > os_ms:
+                            if (c_k == 0 and max(xs0, xe0) >= 0.70) or (c_k == 1 and min(xs0, xe0) <= 0.30):
+                                seg_cross += 1
+                            if xs0 < -0.02 or xs0 > 1.02 or xe0 < -0.02 or xe0 > 1.02:
+                                seg_oob += 1
+                            if (e0 - s0) <= 180 and abs(xe0 - xs0) >= 0.50:
+                                seg_slam += 1
+                seg_dual_ms = 0
+                for tg in range(int(round(os_ms)), int(round(oe_ms)), 100):
+                    if len({c for s, e, c in solid_spans if s <= tg < e}) >= 2:
+                        seg_dual_ms += 100
+                seg_dual_ratio = seg_dual_ms / (seg_dur_s * float(MILISECONDS_PER_SECOND))
+
+                if "sky_ground" in t_tags:
+                    score += 1.4 * min(1.0, seg_sg_alt / max(2.0, 0.8 * seg_dur_s))
+                if "jack_16th" in t_tags:
+                    score += 1.4 * min(1.0, seg_jacks / max(1.0, 0.4 * seg_dur_s))
+                if "cross_hand" in t_tags:
+                    score += 1.4 * min(1.0, seg_cross / max(1.0, 0.3 * seg_dur_s))
+                if "dual_arc" in t_tags:
+                    score += 1.4 * min(1.0, seg_dual_ratio / 0.28)
+                if "chords" in t_tags:
+                    score += 1.2 * min(1.0, seg_chords / max(1.0, 0.4 * seg_dur_s))
+                if "slam_arc" in t_tags:
+                    score += 1.2 * min(1.0, seg_slam / max(1.0, 0.25 * seg_dur_s))
+                if "oob_arc" in t_tags:
+                    score += 1.1 * min(1.0, seg_oob / max(1.0, 0.25 * seg_dur_s))
+                if "trill" in t_tags and len(seg_taps) >= 4:
+                    sf_t = sum(1 for k in range(1, len(seg_taps)) if 15 < (seg_taps[k][0] - seg_taps[k - 1][0]) <= 0.34 * beat_ms)
+                    score += 1.2 * min(1.0, sf_t / max(2.0, 0.8 * seg_dur_s))
+
         # Penalize choppy 0-ms arc teleports, wiggly micro-reversal chains, and degenerate micro-hold spam
         arc_teleports = 0
         micro_arc_reversals = 0
@@ -2581,7 +2852,90 @@ class ArcaeaChartGenerator:
         score -= 1.2 * arc_teleports + 0.8 * micro_arc_reversals + 1.5 * max(0, short_hold_count - 3)
         score -= 3.5 * stacked_slam_spam
         score -= 3.0 * hold_issues + 2.0 * same_color_overlaps
-        return float(score)
+
+        # Closed-loop per-window combo tracking term
+        combo_ok = True
+        if win_target_combo is not None and win_target_combo >= 12.0:
+            eff_t = timings if timings else [TimingEvent(0, round(60000.0 / max(30.0, beat_ms), 2), 4.0)]
+            draft_combo, _ = ArcaeaChartGenerator._estimate_events_combo(
+                decoded_events,
+                eff_t,
+                start_eval,
+                win_end_ms,
+                initial_open_colors=initial_open_colors,
+                initial_open_holds=initial_open_holds,
+                frame_time_ms=frame_time_ms,
+            )
+            rel_c_err = abs(float(draft_combo) - float(win_target_combo)) / max(float(win_target_combo), 20.0)
+            score -= 3.6 * max(0.0, rel_c_err - 0.08)
+            if rel_c_err <= 0.12:
+                score += 0.6
+            if rel_c_err > 0.25:
+                combo_ok = False
+
+        is_clean = (
+            hold_issues == 0
+            and same_color_overlaps == 0
+            and arc_teleports == 0
+            and stacked_slam_spam == 0
+            and short_hold_count <= 2
+            and not (win_energy >= 0.25 and (n_attacks + solid_arc_starts) < 4)
+            and combo_ok
+        )
+        return float(score), bool(is_clean)
+
+    @staticmethod
+    def _score_window_draft(
+        decoded_events: list[Event],
+        *,
+        frame_time_ms: float,
+        lb_ms: float,
+        win_end_ms: float,
+        win_energy: float,
+        win_onset_slice: Optional[np.ndarray],
+        energy_step_ms: int,
+        target_attack_nps: float,
+        beat_ms: float,
+        max_hold_ms: Optional[int],
+        initial_open_colors: set[int],
+        initial_open_holds: dict[int, int],
+        coord_scale: float = 20.0,
+        max_fast_ratio: float = 0.28,
+        win_fine_onset_slice: Optional[np.ndarray] = None,
+        fine_step_ms: int = 20,
+        pattern_tags: tuple[str, ...] = (),
+        reference_profile: Optional[object] = None,
+        target_rating: Optional[float] = None,
+        timeline: tuple = (),
+        win_target_combo: Optional[float] = None,
+        timings: Optional[list[TimingEvent]] = None,
+    ) -> float:
+        """Score one window draft for audio-energy pacing, onset sync, arc continuity, combo target, and pattern fit."""
+        sc, _ = ArcaeaChartGenerator._score_window_draft_detailed(
+            decoded_events,
+            frame_time_ms=frame_time_ms,
+            lb_ms=lb_ms,
+            win_end_ms=win_end_ms,
+            win_energy=win_energy,
+            win_onset_slice=win_onset_slice,
+            energy_step_ms=energy_step_ms,
+            target_attack_nps=target_attack_nps,
+            beat_ms=beat_ms,
+            max_hold_ms=max_hold_ms,
+            initial_open_colors=initial_open_colors,
+            initial_open_holds=initial_open_holds,
+            coord_scale=coord_scale,
+            max_fast_ratio=max_fast_ratio,
+            win_fine_onset_slice=win_fine_onset_slice,
+            fine_step_ms=fine_step_ms,
+            pattern_tags=pattern_tags,
+            reference_profile=reference_profile,
+            target_rating=target_rating,
+            timeline=timeline,
+            win_target_combo=win_target_combo,
+            timings=timings,
+        )
+        return sc
 
     def generate_candidates(
         self,
@@ -2674,15 +3028,75 @@ class ArcaeaChartGenerator:
             target_max_fast_ratio = min(0.55, target_max_fast_ratio + 0.06)
         elif gen_cfg.style == "arc_heavy":
             target_atk_nps *= 0.80
-        beat_ms = 60000.0 / max(30.0, float(fixed_timings[0].bpm))
+        if gen_cfg.target_combo is not None and gen_cfg.target_combo > 0 and not gen_cfg.closed_loop_combo:
+            default_c = _default_combo_for_rating(gen_cfg.rating, gen_cfg.diff_class, song_length_ms)
+            combo_scale = float(np.clip(float(gen_cfg.target_combo) / float(max(1, default_c)), 0.70, 1.35))
+            target_atk_nps *= combo_scale
+        base_bpm_val = float(fixed_timings[0].bpm) if fixed_timings else 150.0
+        beat_ms = 60000.0 / max(30.0, base_bpm_val)
+
+        # Precompute energy- and timeline-weighted per-window combo budgets for closed-loop target_combo control
+        use_closed_loop = bool(gen_cfg.closed_loop_combo and gen_cfg.target_combo is not None and gen_cfg.target_combo > 0)
+        high_bpm_tick_scale = 0.78 if base_bpm_val >= 255.0 else 1.0
+        prior_cpa_map = {
+            "stream": 1.42 * high_bpm_tick_scale,
+            "sky_ground": 1.52 * high_bpm_tick_scale,
+            "balanced": 1.78 * high_bpm_tick_scale,
+            "custom": 1.75 * high_bpm_tick_scale,
+            "arc_heavy": 2.30 * high_bpm_tick_scale,
+        }
+        prior_cpa = max(1.12, float(prior_cpa_map.get(gen_cfg.style, 1.75 * high_bpm_tick_scale)))
+        win_plan_weights: list[float] = []
+        win_plan_dscale: list[float] = []
+        win_plan_energy: list[float] = []
+        win_plan_dur_s: list[float] = []
+        for wi_p in range(n_windows):
+            ft_p = float(frame_times_ms[wi_p].item())
+            lb_p = gen_cfg.lookback * self.ms_per_sequence if (wi_p > 0 and gen_cfg.lookback > 0) else 0.0
+            la_p = gen_cfg.lookahead * self.ms_per_sequence if (wi_p < n_windows - 1 and gen_cfg.lookahead > 0) else 0.0
+            ws_p = ft_p + lb_p
+            we_p = ft_p + self.ms_per_sequence - la_p
+            if gen_cfg.energy_guidance:
+                we_p = min(we_p, active_end_ms)
+            dur_p = max(0.0, (we_p - ws_p) / float(MILISECONDS_PER_SECOND))
+            if dur_p < 0.25:
+                win_plan_weights.append(0.0)
+                win_plan_dscale.append(1.0)
+                win_plan_energy.append(0.0)
+                win_plan_dur_s.append(0.0)
+                continue
+            eb0 = max(0, int(ws_p // energy_step_ms))
+            eb1 = min(len(energy_profile), max(eb0 + 1, int(np.ceil(we_p / energy_step_ms))))
+            en_p = float(np.mean(energy_profile[eb0:eb1])) if eb1 > eb0 else 0.0
+            ds_p = 1.0
+            if gen_cfg.timeline:
+                ov_n = 0.0
+                ov_d = 0.0
+                for tseg in gen_cfg.timeline:
+                    os_m = max(ws_p, float(tseg.start_ms))
+                    oe_m = min(we_p, float(tseg.end_ms))
+                    if oe_m > os_m:
+                        ov_n += (oe_m - os_m) * float(tseg.density_scale)
+                        ov_d += oe_m - os_m
+                rem_m = max(0.0, (we_p - ws_p) - ov_d)
+                ds_p = float(np.clip((ov_n + rem_m) / max(1.0, ov_d + rem_m), 0.55, 1.50))
+            w_p = 0.0 if en_p < 0.06 else dur_p * float(np.clip(0.45 + 0.85 * en_p, 0.35, 1.35)) * ds_p
+            win_plan_weights.append(w_p)
+            win_plan_dscale.append(ds_p)
+            win_plan_energy.append(en_p)
+            win_plan_dur_s.append(dur_p)
+        total_plan_weight = float(sum(win_plan_weights))
 
         if verbose:
             bpm_src = "auto_bpm, " if (gen_cfg.timing_mode != "model" and (gen_cfg.bpm is None or float(gen_cfg.bpm) <= 0.0)) else ""
             phase_str = f", auto_phase={fixed_timings[1].time}ms" if len(fixed_timings) > 1 else ""
             pat_str = f", patterns={list(gen_cfg.pattern_tags)}" if gen_cfg.pattern_tags else ""
+            tl_str = f", timeline_segs={len(gen_cfg.timeline)}" if gen_cfg.timeline else ""
+            cl_str = f", closed_loop_combo={gen_cfg.target_combo}" if use_closed_loop else ""
+            ad_str = f", adaptive_samples={gen_cfg.adaptive_window_samples}" if gen_cfg.window_samples > 1 else ""
             print(
                 f"Using timing BPM={fixed_timings[0].bpm} "
-                f"({bpm_src}mode={gen_cfg.timing_mode}, offset={gen_cfg.offset_ms}ms{phase_str}{pat_str}, "
+                f"({bpm_src}mode={gen_cfg.timing_mode}, offset={gen_cfg.offset_ms}ms{phase_str}{pat_str}{tl_str}{cl_str}{ad_str}, "
                 f"beats={len(timing_event_times)})"
             )
 
@@ -2700,6 +3114,10 @@ class ArcaeaChartGenerator:
 
             map_events: list[Event] = []
             map_event_times: list[int] = []
+            first_pass_accepts = 0
+            total_drafts_run = 0
+            windows_executed = 0
+
             iterator = (
                 tqdm(range(n_windows), desc=f"Candidate {cand_idx + 1}/{num_candidates}", dynamic_ncols=True)
                 if verbose
@@ -2780,66 +3198,128 @@ class ArcaeaChartGenerator:
                 if gen_cfg.energy_guidance and active_end_ms < (frame_time_ms + self.ms_per_sequence):
                     active_end_rel_ms = int(round(active_end_ms - frame_time_ms))
 
+                cutoff_win = (
+                    frame_time_ms + (1.0 - gen_cfg.lookahead) * self.ms_per_sequence
+                    if trim_lookahead
+                    else frame_time_ms + self.ms_per_sequence
+                )
+                eff_win_end_ms = min(cutoff_win, active_end_ms if gen_cfg.energy_guidance else cutoff_win)
+
+                # Closed-loop combo control: track cumulative combo vs remaining energy-weighted song budget
+                win_target_atk_nps = target_atk_nps
+                win_target_combo: Optional[float] = None
+                combo_pressure = 0.0
+                if use_closed_loop and total_plan_weight > 0.0 and win_plan_weights[wi] > 0.0:
+                    cum_combo, cum_attacks = self._estimate_events_combo(
+                        map_events,
+                        fixed_timings,
+                        0.0,
+                        frame_time_ms + lb_ms,
+                    )
+                    rem_combo = max(0.0, float(gen_cfg.target_combo) - float(cum_combo))
+                    rem_weight = float(sum(win_plan_weights[wi:]))
+                    win_w = win_plan_weights[wi]
+                    win_target_combo = rem_combo * (win_w / max(rem_weight, 1e-6))
+                    obs_cpa = (float(cum_combo) + 45.0 * prior_cpa) / max(1.0, float(cum_attacks) + 45.0)
+                    expected_natural_rem = target_atk_nps * obs_cpa * rem_weight
+                    pressure_ratio = rem_combo / max(20.0, expected_natural_rem)
+                    combo_pressure = float(np.clip(math.log(max(0.25, pressure_ratio)), -0.70, 0.85))
+                    win_dur_eff = max(0.5, (eff_win_end_ms - (frame_time_ms + lb_ms)) / float(MILISECONDS_PER_SECOND))
+                    energy_fac_w = float(np.clip(0.45 + 0.85 * win_energy, 0.35, 1.35))
+                    raw_atk_nps = (win_target_combo / win_dur_eff) / max(1.08, obs_cpa)
+                    win_target_atk_nps = float(
+                        np.clip(
+                            raw_atk_nps / max(0.35, energy_fac_w * win_plan_dscale[wi]),
+                            max(1.2, 0.45 * target_atk_nps),
+                            min(15.0, 2.25 * target_atk_nps),
+                        )
+                    )
+
                 prompt = prefix + timing_block + [self.tokenizer.context_sos[ContextType.MAP]] + lb_tokens
-                draft_token_lists = self._generate_window_context_batch(
-                    enc_hidden[wi],
-                    prompt,
-                    batch_size=win_bsz,
-                    context_type=ContextType.MAP,
-                    lookback_time_ms=lb_ms,
-                    lookahead_time_ms=la_ms,
-                    gen_cfg=gen_cfg,
-                    initial_open_colors=carry_colors,
-                    initial_open_holds=carry_holds,
-                    initial_arc_streak_ms=carry_streak_ms,
-                    window_energy_profile=win_energy_slice if gen_cfg.energy_guidance else None,
-                    energy_step_ms=energy_step_ms,
-                    target_attack_nps=target_atk_nps if gen_cfg.energy_guidance else None,
-                    beat_ms=beat_ms if gen_cfg.energy_guidance else None,
-                    active_end_rel_ms=active_end_rel_ms,
+
+                def _score_draft(d_evs: list[Event]) -> tuple[float, bool]:
+                    return self._score_window_draft_detailed(
+                        d_evs,
+                        frame_time_ms=frame_time_ms,
+                        lb_ms=lb_ms,
+                        win_end_ms=eff_win_end_ms,
+                        win_energy=win_energy,
+                        win_onset_slice=win_onset_slice,
+                        energy_step_ms=energy_step_ms,
+                        target_attack_nps=win_target_atk_nps,
+                        beat_ms=beat_ms,
+                        max_hold_ms=gen_cfg.max_hold_ms,
+                        initial_open_colors=carry_colors,
+                        initial_open_holds=carry_holds,
+                        coord_scale=float(self.coord_scale),
+                        max_fast_ratio=target_max_fast_ratio,
+                        win_fine_onset_slice=win_fine_onset_slice,
+                        fine_step_ms=fine_step_ms,
+                        pattern_tags=gen_cfg.pattern_tags,
+                        reference_profile=gen_cfg.reference_profile,
+                        target_rating=gen_cfg.rating,
+                        timeline=gen_cfg.timeline,
+                        win_target_combo=win_target_combo,
+                        timings=fixed_timings,
+                    )
+
+                def _run_batch(bsz_req: int) -> list[list[Event]]:
+                    tok_lists = self._generate_window_context_batch(
+                        enc_hidden[wi],
+                        prompt,
+                        batch_size=bsz_req,
+                        context_type=ContextType.MAP,
+                        lookback_time_ms=lb_ms,
+                        lookahead_time_ms=la_ms,
+                        gen_cfg=gen_cfg,
+                        initial_open_colors=carry_colors,
+                        initial_open_holds=carry_holds,
+                        initial_arc_streak_ms=carry_streak_ms,
+                        window_energy_profile=win_energy_slice if gen_cfg.energy_guidance else None,
+                        energy_step_ms=energy_step_ms,
+                        target_attack_nps=win_target_atk_nps if gen_cfg.energy_guidance else None,
+                        beat_ms=beat_ms if gen_cfg.energy_guidance else None,
+                        active_end_rel_ms=active_end_rel_ms,
+                        frame_time_ms=frame_time_ms,
+                        combo_pressure=combo_pressure,
+                    )
+                    return [
+                        self._decode_tokens_absolute(
+                            self._strip_trailing_boundary_tokens(toks, ContextType.MAP, lb_ms, la_ms),
+                            frame_time_ms,
+                            stop_ids,
+                        )
+                        for toks in tok_lists
+                    ]
+
+                windows_executed += 1
+                has_explicit_tl_pat = any(
+                    seg.pattern_tags and seg.start_ms < eff_win_end_ms and seg.end_ms > (frame_time_ms + lb_ms)
+                    for seg in gen_cfg.timeline
                 )
 
-                decoded_drafts = [
-                    self._decode_tokens_absolute(
-                        self._strip_trailing_boundary_tokens(toks, ContextType.MAP, lb_ms, la_ms),
-                        frame_time_ms,
-                        stop_ids,
-                    )
-                    for toks in draft_token_lists
-                ]
-
-                if len(decoded_drafts) == 1:
-                    decoded = decoded_drafts[0]
+                if win_bsz == 1 or (gen_cfg.energy_guidance and gen_cfg.adaptive_window_samples and win_energy < 0.16):
+                    decoded = _run_batch(1)[0]
+                    total_drafts_run += 1
+                    first_pass_accepts += 1
+                elif gen_cfg.adaptive_window_samples:
+                    # Two-stage adaptive resampling: fast single-draft probe first; batch-resample only if needed
+                    probe_draft = _run_batch(1)[0]
+                    total_drafts_run += 1
+                    probe_sc, probe_clean = _score_draft(probe_draft)
+                    eff_thresh = float(gen_cfg.adaptive_score_threshold) + (0.25 if has_explicit_tl_pat else 0.0)
+                    if probe_clean and probe_sc >= eff_thresh:
+                        decoded = probe_draft
+                        first_pass_accepts += 1
+                    else:
+                        extra_drafts = _run_batch(win_bsz - 1)
+                        total_drafts_run += len(extra_drafts)
+                        all_scored = [(probe_sc, probe_draft)] + [(_score_draft(d)[0], d) for d in extra_drafts]
+                        decoded = max(all_scored, key=lambda x: x[0])[1]
                 else:
-                    cutoff_win = (
-                        frame_time_ms + (1.0 - gen_cfg.lookahead) * self.ms_per_sequence
-                        if trim_lookahead
-                        else frame_time_ms + self.ms_per_sequence
-                    )
-                    decoded = max(
-                        decoded_drafts,
-                        key=lambda d: self._score_window_draft(
-                            d,
-                            frame_time_ms=frame_time_ms,
-                            lb_ms=lb_ms,
-                            win_end_ms=min(cutoff_win, active_end_ms if gen_cfg.energy_guidance else cutoff_win),
-                            win_energy=win_energy,
-                            win_onset_slice=win_onset_slice,
-                            energy_step_ms=energy_step_ms,
-                            target_attack_nps=target_atk_nps,
-                            beat_ms=beat_ms,
-                            max_hold_ms=gen_cfg.max_hold_ms,
-                            initial_open_colors=carry_colors,
-                            initial_open_holds=carry_holds,
-                            coord_scale=float(self.coord_scale),
-                            max_fast_ratio=target_max_fast_ratio,
-                            win_fine_onset_slice=win_fine_onset_slice,
-                            fine_step_ms=fine_step_ms,
-                            pattern_tags=gen_cfg.pattern_tags,
-                            reference_profile=gen_cfg.reference_profile,
-                            target_rating=gen_cfg.rating,
-                        ),
-                    )
+                    decoded_drafts = _run_batch(win_bsz)
+                    total_drafts_run += len(decoded_drafts)
+                    decoded = max(decoded_drafts, key=lambda d: _score_draft(d)[0])
 
                 map_events.extend(decoded)
                 update_event_times(
@@ -2852,6 +3332,28 @@ class ArcaeaChartGenerator:
                     cutoff = frame_time_ms + (1.0 - gen_cfg.lookahead) * self.ms_per_sequence
                     self._trim_events_after(map_events, map_event_times, cutoff)
 
+            if verbose and windows_executed > 0:
+                if win_bsz > 1 and gen_cfg.adaptive_window_samples:
+                    full_drafts = windows_executed * win_bsz
+                    print(
+                        f"[AdaptiveResample] Candidate {cand_idx + 1}/{num_candidates}: "
+                        f"{first_pass_accepts}/{windows_executed} windows accepted on 1st pass "
+                        f"({total_drafts_run}/{full_drafts} drafts run, {full_drafts / max(1, total_drafts_run):.2f}x draft reduction)"
+                    )
+                if use_closed_loop:
+                    est_c, est_a = self._estimate_events_combo(
+                        map_events,
+                        fixed_timings,
+                        0.0,
+                        active_end_ms if gen_cfg.energy_guidance else song_length_ms,
+                    )
+                    diff_c = est_c - int(gen_cfg.target_combo)
+                    pct_c = 100.0 * diff_c / max(1, int(gen_cfg.target_combo))
+                    print(
+                        f"[ClosedLoopCombo] Candidate {cand_idx + 1}/{num_candidates}: "
+                        f"raw est_combo={est_c} (attacks={est_a}) vs target={gen_cfg.target_combo} ({diff_c:+d}, {pct_c:+.1f}%)"
+                    )
+
             if gen_cfg.energy_guidance:
                 max_t_keep = min(song_length_ms + 500.0, active_end_ms + 50.0)
                 candidates.append([ev for ev, t in zip(map_events, map_event_times) if 0 <= t <= max_t_keep])
@@ -2859,3 +3361,363 @@ class ArcaeaChartGenerator:
                 candidates.append(self._clip_song_bounds(map_events, map_event_times, song_length_ms))
 
         return candidates, fixed_timings
+
+    def prepare_targeted_audio_windows(
+        self,
+        audio_path: str | Path,
+        *,
+        span_start_ms: float,
+        span_end_ms: float,
+        context_ms: float = 3500.0,
+        lookback: float = 0.2,
+    ) -> tuple[np.ndarray, torch.Tensor, torch.Tensor, float]:
+        """Load audio and slice ONLY the minimal windows covering [span_start_ms - context_ms, span_end_ms]."""
+        audio_samples = load_audio_file(
+            str(audio_path),
+            self.sample_rate,
+            speed=1.0,
+            normalize=True,
+        )
+        song_length_ms = float(get_song_length(audio_samples, self.sample_rate))
+
+        rem = len(audio_samples) % self.hop_length
+        if rem != 0 or len(audio_samples) == 0:
+            pad_len = self.hop_length - rem if len(audio_samples) > 0 else self.hop_length
+            padded = np.pad(audio_samples, [0, pad_len])
+        else:
+            padded = audio_samples
+
+        frames_2d = np.reshape(padded, (-1, self.hop_length))
+        num_frames = frames_2d.shape[0]
+        frames_per_ms = self.sample_rate / self.hop_length / MILISECONDS_PER_SECOND
+
+        max_ctx_ms = 0.35 * self.ms_per_sequence
+        eff_ctx_ms = min(max(0.0, float(context_ms)), max_ctx_ms)
+        first_start_ms = max(0.0, float(span_start_ms) - eff_ctx_ms)
+        target_end_ms = min(song_length_ms, float(span_end_ms))
+
+        effective_span = max(0.05, 1.0 - max(0.0, lookback))
+        stride_frames = max(1, int(round(effective_span * self.frame_seq_len)))
+
+        window_list: list[np.ndarray] = []
+        frame_times: list[float] = []
+        start_frame = max(0, min(max(0, num_frames - 1), int(round(first_start_ms * frames_per_ms))))
+        while True:
+            end_frame = min(start_frame + self.frame_seq_len, num_frames)
+            chunk = frames_2d[start_frame:end_frame]
+            if chunk.shape[0] < self.frame_seq_len:
+                buf = np.zeros((self.frame_seq_len, self.hop_length), dtype=np.float32)
+                buf[: chunk.shape[0]] = chunk
+                chunk = buf
+            ft_ms = float(start_frame / frames_per_ms)
+            window_list.append(chunk.reshape(-1).astype(np.float32))
+            frame_times.append(ft_ms)
+            if (ft_ms + self.ms_per_sequence) >= (target_end_ms - 10.0):
+                break
+            start_frame += stride_frames
+            if start_frame >= num_frames:
+                break
+
+        frames_tensor = torch.from_numpy(np.stack(window_list, axis=0)).to(torch.float32)
+        frame_times_tensor = torch.tensor(frame_times, dtype=torch.float32)
+        return audio_samples, frames_tensor, frame_times_tensor, song_length_ms
+
+    def generate_inpaint_candidates(
+        self,
+        audio_path: str | Path,
+        base_chart: AffChart,
+        *,
+        inpaint_start_ms: int,
+        inpaint_end_ms: int,
+        gen_cfg: ArcaeaGenerationConfig,
+        num_candidates: int = 1,
+        context_ms: int = 3500,
+        section_target_combo: Optional[int] = None,
+        verbose: bool = True,
+    ) -> tuple[list[list[Event]], list[TimingEvent]]:
+        """Regenerate ONLY [inpaint_start_ms, inpaint_end_ms) conditioned on existing chart prefix & exact original timings."""
+        from .aff_postprocessor import extract_prefix_subchart
+
+        s_ms = max(0, int(inpaint_start_ms))
+        e_ms = int(inpaint_end_ms)
+        if e_ms <= s_ms + 200:
+            raise ValueError(f"Inpaint span must be > 200ms, got [{s_ms}ms, {e_ms}ms]")
+
+        audio_samples, frames, frame_times_ms, song_length_ms = self.prepare_targeted_audio_windows(
+            audio_path,
+            span_start_ms=float(s_ms),
+            span_end_ms=float(e_ms),
+            context_ms=float(context_ms),
+            lookback=gen_cfg.lookback,
+        )
+        e_ms = min(e_ms, int(round(song_length_ms)))
+        n_windows = frames.shape[0]
+        energy_step_ms = 250
+        energy_profile, onset_profile, _ = compute_audio_energy_profile(
+            audio_samples,
+            self.sample_rate,
+            step_ms=energy_step_ms,
+        )
+        fine_step_ms = 20
+        fine_onset_profile = compute_fine_onset_envelope(
+            audio_samples,
+            self.sample_rate,
+            step_ms=fine_step_ms,
+        )
+
+        base_timings = base_chart.root_timings()
+        if not base_timings:
+            est_bpm = (
+                float(gen_cfg.bpm)
+                if (gen_cfg.bpm is not None and float(gen_cfg.bpm) > 0.0)
+                else estimate_bpm_from_audio(audio_samples, self.sample_rate)
+            )
+            base_timings = [TimingEvent(time=0, bpm=round(est_bpm, 2), beats=4.0)]
+
+        timing_chart = AffChart(header=copy.deepcopy(base_chart.header), events=list(base_timings))
+        timing_events, timing_event_times = self.aff_parser.parse_timing(
+            timing_chart,
+            song_length=song_length_ms,
+        )
+
+        # Extract prefix lookback notes from [first_window_start, s_ms) so generation continues seamlessly
+        first_ft_ms = float(frame_times_ms[0].item())
+        prefix_events: list[Event] = []
+        prefix_times: list[int] = []
+        if s_ms > first_ft_ms + 50.0:
+            sub_prefix = extract_prefix_subchart(base_chart, int(round(first_ft_ms)), s_ms)
+            prefix_events, prefix_times = self.aff_parser.parse(
+                sub_prefix,
+                emit_traces=False,
+                include_noinput=False,
+            )
+
+        if verbose:
+            print(
+                f"[Inpaint] Span={s_ms / 1000.0:.2f}s..{e_ms / 1000.0:.2f}s ({(e_ms - s_ms) / 1000.0:.2f}s) | "
+                f"Targeted windows={n_windows} (vs full song {song_length_ms / 1000.0:.1f}s) | "
+                f"Prefix events={len(prefix_events)} | BPM={base_timings[0].bpm}"
+            )
+
+        enc_hidden = self.precompute_encoder(frames, frame_times_ms, song_length_ms, gen_cfg.rating)
+
+        target_atk_nps = expected_attack_nps_for_rating(gen_cfg.rating)
+        target_max_fast_ratio = expected_fast_ratio_for_rating(gen_cfg.rating)
+        if gen_cfg.style in ("stream", "sky_ground"):
+            target_atk_nps *= 1.10
+            target_max_fast_ratio = min(0.55, target_max_fast_ratio + 0.06)
+        elif gen_cfg.style == "arc_heavy":
+            target_atk_nps *= 0.80
+
+        base_bpm_val = float(base_timings[0].bpm) if base_timings else 150.0
+        beat_ms = 60000.0 / max(30.0, base_bpm_val)
+        stop_ids = {self.tokenizer.eos_id, self.tokenizer.context_eos[ContextType.MAP]}
+        win_bsz = max(1, int(gen_cfg.window_samples))
+        candidates: list[list[Event]] = []
+
+        # Per-window weights for optional section_target_combo
+        span_weights: list[float] = []
+        for wi_p in range(n_windows):
+            ft_p = float(frame_times_ms[wi_p].item())
+            ws_p = float(s_ms) if wi_p == 0 else max(float(s_ms), ft_p + gen_cfg.lookback * self.ms_per_sequence)
+            we_p = min(float(e_ms), ft_p + self.ms_per_sequence)
+            dur_p = max(0.0, (we_p - ws_p) / float(MILISECONDS_PER_SECOND))
+            eb0 = max(0, int(ws_p // energy_step_ms))
+            eb1 = min(len(energy_profile), max(eb0 + 1, int(np.ceil(we_p / energy_step_ms))))
+            en_p = float(np.mean(energy_profile[eb0:eb1])) if eb1 > eb0 else 0.5
+            span_weights.append(dur_p * float(np.clip(0.45 + 0.85 * en_p, 0.35, 1.35)))
+        total_span_w = float(sum(span_weights))
+
+        for cand_idx in range(num_candidates):
+            if gen_cfg.seed is not None:
+                cand_seed = gen_cfg.seed + cand_idx
+                random.seed(cand_seed)
+                torch.manual_seed(cand_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(cand_seed)
+
+            map_events: list[Event] = list(prefix_events)
+            map_event_times: list[int] = list(prefix_times)
+
+            iterator = (
+                tqdm(range(n_windows), desc=f"Inpaint {cand_idx + 1}/{num_candidates}", dynamic_ncols=True)
+                if verbose
+                else range(n_windows)
+            )
+            for wi in iterator:
+                frame_time_ms = float(frame_times_ms[wi].item())
+                if wi == 0:
+                    lb_ms = max(0.0, float(s_ms) - frame_time_ms)
+                else:
+                    last_gen_ms = float(map_event_times[-1]) if map_event_times else frame_time_ms
+                    lb_ms = min(gen_cfg.lookback * self.ms_per_sequence, max(0.0, last_gen_ms - frame_time_ms + 20.0))
+
+                prefix = self._build_special_prefix_tokens(gen_cfg, frame_time_ms, song_length_ms)
+                win_timings = self._slice_events_by_time(
+                    timing_events,
+                    timing_event_times,
+                    frame_time_ms,
+                    frame_time_ms + self.ms_per_sequence,
+                )
+                timing_tokens = self._encode_events_relative(win_timings, frame_time_ms)
+                max_timing_tok = max(16, self.tgt_seq_len // 4)
+                if len(timing_tokens) > max_timing_tok:
+                    timing_tokens = timing_tokens[:max_timing_tok]
+                timing_block = (
+                    [self.tokenizer.context_sos[ContextType.TIMING]]
+                    + timing_tokens
+                    + [self.tokenizer.context_eos[ContextType.TIMING]]
+                )
+
+                lb_indices = (
+                    [
+                        idx
+                        for idx, t in enumerate(map_event_times)
+                        if frame_time_ms <= t < frame_time_ms + lb_ms
+                    ]
+                    if lb_ms > 0
+                    else []
+                )
+                max_lb = max(16, self.tgt_seq_len // 3)
+                if len(lb_indices) > max_lb:
+                    lb_indices = lb_indices[-max_lb:]
+                lookback_evs = [map_events[idx] for idx in lb_indices]
+                lb_tokens = self._encode_events_relative(lookback_evs, frame_time_ms)
+
+                # Start window 0 with clean free hands (prefix holds/arcs were clipped at s_ms)
+                if wi == 0:
+                    carry_colors, carry_holds, carry_streak_ms = set(), {}, 0
+                else:
+                    pre_end_idx = lb_indices[0] if lb_indices else len(map_events)
+                    carry_colors, carry_holds, carry_streak_ms = self._compute_carry_state(
+                        map_events[:pre_end_idx],
+                        frame_time_ms,
+                        max_hold_ms=gen_cfg.max_hold_ms,
+                    )
+
+                b_start = max(0, int(frame_time_ms // energy_step_ms))
+                b_end = min(len(energy_profile), max(b_start + 1, int(np.ceil((frame_time_ms + self.ms_per_sequence) / energy_step_ms))))
+                win_energy_slice = energy_profile[b_start:b_end]
+                win_onset_slice = onset_profile[b_start:b_end]
+                fb_start = max(0, int(frame_time_ms // fine_step_ms))
+                fb_end = min(len(fine_onset_profile), max(fb_start + 1, int(np.ceil((frame_time_ms + self.ms_per_sequence) / fine_step_ms))))
+                win_fine_onset_slice = fine_onset_profile[fb_start:fb_end]
+
+                eff_win_end_ms = min(float(e_ms), frame_time_ms + self.ms_per_sequence)
+                eval_b0 = max(b_start, int((frame_time_ms + lb_ms) // energy_step_ms))
+                eval_b1 = min(len(energy_profile), max(eval_b0 + 1, int(np.ceil(eff_win_end_ms / energy_step_ms))))
+                win_energy = float(np.mean(energy_profile[eval_b0:eval_b1])) if eval_b1 > eval_b0 else 0.5
+
+                # Cleanly close open holds/arcs and emit EOS at inpaint_end_ms on final window
+                active_end_rel_ms: Optional[int] = None
+                if float(e_ms) < (frame_time_ms + self.ms_per_sequence):
+                    active_end_rel_ms = max(int(round(lb_ms)) + 100, int(round(float(e_ms) - frame_time_ms - 25.0)))
+
+                win_target_atk_nps = target_atk_nps
+                win_target_combo: Optional[float] = None
+                combo_pressure = 0.0
+                if section_target_combo is not None and section_target_combo > 0 and total_span_w > 0.0 and span_weights[wi] > 0.0:
+                    cur_infill_c, _ = self._estimate_events_combo(
+                        map_events,
+                        base_timings,
+                        float(s_ms),
+                        frame_time_ms + lb_ms,
+                    )
+                    rem_c = max(0.0, float(section_target_combo) - float(cur_infill_c))
+                    rem_w = float(sum(span_weights[wi:]))
+                    win_target_combo = rem_c * (span_weights[wi] / max(rem_w, 1e-6))
+                    win_dur_s = max(0.5, (eff_win_end_ms - (frame_time_ms + lb_ms)) / float(MILISECONDS_PER_SECOND))
+                    prior_cpa = 1.45 if gen_cfg.style == "stream" else 1.75
+                    raw_nps = (win_target_combo / win_dur_s) / prior_cpa
+                    win_target_atk_nps = float(np.clip(raw_nps, max(1.2, 0.45 * target_atk_nps), min(15.0, 2.25 * target_atk_nps)))
+                    combo_pressure = float(np.clip(math.log(max(0.25, raw_nps / max(1.0, target_atk_nps))), -0.70, 0.85))
+
+                prompt = prefix + timing_block + [self.tokenizer.context_sos[ContextType.MAP]] + lb_tokens
+
+                def _score_infill_draft(d_evs: list[Event]) -> tuple[float, bool]:
+                    return self._score_window_draft_detailed(
+                        d_evs,
+                        frame_time_ms=frame_time_ms,
+                        lb_ms=lb_ms,
+                        win_end_ms=eff_win_end_ms,
+                        win_energy=win_energy,
+                        win_onset_slice=win_onset_slice,
+                        energy_step_ms=energy_step_ms,
+                        target_attack_nps=win_target_atk_nps,
+                        beat_ms=beat_ms,
+                        max_hold_ms=gen_cfg.max_hold_ms,
+                        initial_open_colors=carry_colors,
+                        initial_open_holds=carry_holds,
+                        coord_scale=float(self.coord_scale),
+                        max_fast_ratio=target_max_fast_ratio,
+                        win_fine_onset_slice=win_fine_onset_slice,
+                        fine_step_ms=fine_step_ms,
+                        pattern_tags=gen_cfg.pattern_tags,
+                        reference_profile=gen_cfg.reference_profile,
+                        target_rating=gen_cfg.rating,
+                        timeline=gen_cfg.timeline,
+                        win_target_combo=win_target_combo,
+                        timings=base_timings,
+                    )
+
+                def _run_infill_batch(bsz_req: int) -> list[list[Event]]:
+                    tok_lists = self._generate_window_context_batch(
+                        enc_hidden[wi],
+                        prompt,
+                        batch_size=bsz_req,
+                        context_type=ContextType.MAP,
+                        lookback_time_ms=lb_ms,
+                        lookahead_time_ms=0.0,
+                        gen_cfg=gen_cfg,
+                        initial_open_colors=carry_colors,
+                        initial_open_holds=carry_holds,
+                        initial_arc_streak_ms=carry_streak_ms,
+                        window_energy_profile=win_energy_slice if gen_cfg.energy_guidance else None,
+                        energy_step_ms=energy_step_ms,
+                        target_attack_nps=win_target_atk_nps if gen_cfg.energy_guidance else None,
+                        beat_ms=beat_ms if gen_cfg.energy_guidance else None,
+                        active_end_rel_ms=active_end_rel_ms,
+                        frame_time_ms=frame_time_ms,
+                        combo_pressure=combo_pressure,
+                    )
+                    return [
+                        self._decode_tokens_absolute(
+                            self._strip_trailing_boundary_tokens(toks, ContextType.MAP, lb_ms, 0.0),
+                            frame_time_ms,
+                            stop_ids,
+                        )
+                        for toks in tok_lists
+                    ]
+
+                # Inpaint covers only 1-3 windows (already super fast), so use full win_bsz unless adaptive passes very cleanly
+                if win_bsz == 1:
+                    decoded = _run_infill_batch(1)[0]
+                elif gen_cfg.adaptive_window_samples:
+                    probe = _run_infill_batch(1)[0]
+                    p_sc, p_clean = _score_infill_draft(probe)
+                    if p_clean and p_sc >= (float(gen_cfg.adaptive_score_threshold) + 0.35):
+                        decoded = probe
+                    else:
+                        extras = _run_infill_batch(win_bsz - 1)
+                        all_sc = [(p_sc, probe)] + [(_score_infill_draft(d)[0], d) for d in extras]
+                        decoded = max(all_sc, key=lambda x: x[0])[1]
+                else:
+                    drafts = _run_infill_batch(win_bsz)
+                    decoded = max(drafts, key=lambda d: _score_infill_draft(d)[0])
+
+                map_events.extend(decoded)
+                update_event_times(
+                    map_events,
+                    map_event_times,
+                    end_time=frame_time_ms + self.ms_per_sequence,
+                    types_first=False,
+                )
+
+            # Keep ONLY newly generated events inside [s_ms, e_ms]
+            infill_only = [
+                ev for ev, t in zip(map_events, map_event_times)
+                if s_ms <= t <= e_ms
+            ]
+            candidates.append(infill_only)
+
+        return candidates, base_timings

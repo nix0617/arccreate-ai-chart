@@ -3,6 +3,7 @@
 **English** | [繁體中文](README_zh.md)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/nix0617/arccreate-ai-chart/blob/main/colab/arccreate_ai_chart_en.ipynb)
+[![Watch Demo on YouTube](https://img.shields.io/badge/YouTube-Demo%20Video-red?logo=youtube&logoColor=white)](https://youtu.be/IZ-NMsnKlSY)
 
 An open-source AI chart generation and LoRA fine-tuning pipeline for the **ArcCreate (`.aff`)** rhythm game chart format, built on top of [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) (`OliBomby/Mapperatorinator-v32`, MIT License).
 
@@ -12,6 +13,14 @@ An open-source AI chart generation and LoRA fine-tuning pipeline for the **ArcCr
 > - **No datasets, audio files, copyrighted `.aff` charts, or pretrained LoRA weights are included or claimed.**
 > - You must **Bring Your Own Dataset (BYOD)** consisting of your own original charts or community charts that you are authorized to use for training.
 > - This is an independent community project targeting the **ArcCreate** `.aff` chart specification and is **not affiliated with, endorsed by, or associated with lowiro**.
+
+---
+
+## Demo Video
+
+[![ArcCreate AI Chart Generator Demo](https://img.youtube.com/vi/IZ-NMsnKlSY/hqdefault.jpg)](https://youtu.be/IZ-NMsnKlSY)
+
+> Click the thumbnail above or watch directly on YouTube: [https://youtu.be/IZ-NMsnKlSY](https://youtu.be/IZ-NMsnKlSY)
 
 ---
 
@@ -152,7 +161,17 @@ python train.py --config-name arcaea_lora_v32_colab_highdiff \
 
 ---
 
-## Generating Charts (Inference CLI)
+## Generating Charts (Local Web UI or CLI)
+
+### Option A: One-Click Local GPU Web UI (Recommended for Windows / RTX 5060+)
+Place your trained LoRA checkpoint folder (e.g. `checkpoint_3/` containing `lora/` and `custom_checkpoint_0.pkl`) inside `checkpoints/`, then double-click **`start_webui.bat`** (Windows) or run **`./start_webui.sh`** (Linux/macOS).
+
+Your browser will open at `http://127.0.0.1:7860` with three tabs:
+- **Full Song Generation**: Drag-and-drop audio, dropdowns for styles & all 9 patterns, live Qwen/rule timeline preview, closed-loop `TARGET_COMBO`, adaptive resampling speedup, and one-click folder open.
+- **Section Inpainting (5–15s)**: Send any generated or existing `.aff` chart and rewrite only a specific time range (`1:33`–`1:37`).
+- **Playability Inspector**: Instant CPU validation of combo, density, and ergonomics on any `.aff` file.
+
+### Option B: Command-Line Inference (`sample_and_rerank.py`)
 
 Use `workspace/scripts/sample_and_rerank.py` on any `.ogg`, `.wav`, `.flac`, or `.mp3` audio file:
 
@@ -185,8 +204,60 @@ python workspace/scripts/sample_and_rerank.py \
   - `oob_arc` (`出界蛇`) — Wide out-of-bounds arc sweeps
   - `hold_tech` (`鎖手長條`) — Hold-constrained one-hand patterns
 - `--reference-aff /path/to/ref.aff`: Extract note ratios & pattern style from a reference `.aff` file (do not pass audio files).
+- `--target-combo 1800`: Closed-loop per-window combo tracking (dynamically adjusts remaining window density to hit your target combo). Pass `--no-closed-loop-combo` to disable.
+- `--window-samples 4` + adaptive resampling (ON by default): Accepts clean first-pass windows immediately and only batch-resamples challenging windows (~3–4× faster on Colab T4). Pass `--no-adaptive-samples` to force brute-force resampling on every window.
 - `--max-hold-ms 6000`: Cap hold duration (ms).
 - `--allow-multifinger`: Disable strict 2-finger enforcement (for gimmick charts).
+
+### Chart Section Inpainting (Targeted Local Rewrite in 10–25s)
+
+Keep the rest of an existing `.aff` chart completely intact (timings, BPM changes, `noinput` effects, prefix/suffix notes) while regenerating ONLY a specific time range (`--inpaint-start` to `--inpaint-end`) conditioned on the preceding chart context:
+
+```bash
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --checkpoint-dir Mapperatorinator-main/osuT5/logs/<run>/checkpoints/checkpoint_latest \
+  --inpaint-aff /path/to/existing_2.aff \
+  --inpaint-start "1:33" \
+  --inpaint-end "1:37" \
+  --style stream \
+  --patterns "trill" \
+  --rating 11.0 \
+  --num-candidates 1 \
+  --output-dir workspace/outputs/my_inpainted_chart
+```
+*(Accepts seconds like `93`, `MM:SS` like `1:33`, or `1分33秒`. Crossing holds/arcs are split cleanly at exact boundary coordinates.)*
+
+### Natural-Language Chart Director (Zero-Retraining Qwen + Auto Song Structure)
+
+Describe target combo, section pacing (`intro`, `verse`, `buildup`, `chorus`, `bridge`, `outro`), and explicit timestamps (e.g. `30-35s`) in English or Chinese. The pipeline automatically segments the audio into musical sections, runs an open-source Qwen planner (immediately freeing VRAM before chart generation), and switches token-level logit controls & window scoring per time range:
+
+```bash
+# Preview detected song sections & Qwen JSON plan first (fast, no chart generation):
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --prompt "Target 1350 combo, chill intro, sky_ground + jack_16th at 30-35s, intense cross_hand dual_arc on chorus" \
+  --planner-backend qwen \
+  --planner-model Qwen/Qwen2.5-3B-Instruct \
+  --save-plan-json workspace/logs/my_plan.json \
+  --plan-only
+
+# Generate using the natural-language prompt (or pass --plan-json workspace/logs/my_plan.json):
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --checkpoint-dir Mapperatorinator-main/osuT5/logs/<run>/checkpoints/checkpoint_latest \
+  --prompt "Target 1350 combo, chill intro, sky_ground + jack_16th at 30-35s, intense cross_hand dual_arc on chorus" \
+  --planner-backend qwen \
+  --planner-model Qwen/Qwen2.5-3B-Instruct \
+  --output-dir workspace/outputs/my_directed_chart
+```
+
+Planner options:
+- `--planner-backend qwen` (default: `Qwen/Qwen2.5-3B-Instruct`; switchable to `Qwen/Qwen2.5-7B-Instruct` or `Qwen/Qwen3-4B`; add `--planner-4bit` for 4-bit CUDA quantization).
+- `--planner-backend openai_compat --planner-api-base http://localhost:11434/v1 --planner-model qwen2.5:7b` (use local Ollama, vLLM, LM Studio, or any OpenAI-compatible endpoint).
+- `--planner-backend rule` (0-VRAM instant offline bilingual parser).
+- `--structure-backend auto|dsp|allin1` (built-in bar-aligned DSP segmentation by default; uses `allin1` automatically if installed).
+- `--plan-json path/to/plan.json`: Load and reuse a hand-edited JSON timeline directly.
 
 Each run exports a clean ArcCreate-ready folder containing `2.aff` (or `<diff_class>.aff`) and `base.ogg` (or original audio filename). Copy that folder into ArcCreate or create a `.arcproj` pointing to it!
 

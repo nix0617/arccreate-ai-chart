@@ -1932,3 +1932,729 @@ def test_mystery_arc_cleanup_beat_phase_and_pattern_reference_cloning(tmp_path):
         assert "subprocess.Popen(" in cell7_src
 
 
+
+
+def test_audio_structure_qwen_planner_and_timeline_controls(tmp_path: Path, monkeypatch):
+    """Verify automatic song structure analysis, bilingual rule/Qwen planners, token-precision timeline logits + O(1) inc, span-scoped postprocessing, and CLI/Colab integration."""
+    import json
+    import numpy as np
+    import soundfile as sf
+    import transformers
+    from osuT5.osuT5.dataset.aff_parser import (
+        AffChart,
+        AffHeader,
+        ArcNote,
+        HoldNote,
+        TapNote,
+        TimingEvent,
+    )
+    from osuT5.osuT5.event import ContextType, Event, EventType
+    from osuT5.osuT5.inference.aff_postprocessor import clean_aff_chart
+    from osuT5.osuT5.inference.arcaea_generator import (
+        ArcaeaChartGenerator,
+        ArcaeaStateLogitsProcessor,
+        resolve_style_biases,
+    )
+    from osuT5.osuT5.inference.audio_structure import analyze_song_structure
+    from osuT5.osuT5.inference.chart_planner import (
+        ChartPlan,
+        compile_timeline_segments,
+        evaluate_timeline_adherence,
+        plan_chart_from_prompt,
+        plan_chart_rule,
+    )
+    from osuT5.osuT5.tokenizer import Tokenizer
+
+    # 1. Synthesize a 60s multi-section audio track (intro 0-12s, verse 12-28s, buildup 28-36s, chorus 36-52s, outro 52-60s)
+    sr = 16000
+    dur_s = 60.0
+    n_samps = int(dur_s * sr)
+    t_arr = np.arange(n_samps, dtype=np.float32) / sr
+    wave = np.zeros(n_samps, dtype=np.float32)
+    bpm = 150.0
+    step = 60.0 / bpm
+    click_len = int(0.03 * sr)
+    ct = np.arange(click_len, dtype=np.float32) / sr
+    kick = np.sin(2.0 * np.pi * 140.0 * ct) * np.exp(-ct * 60.0)
+    hat = np.sin(2.0 * np.pi * 2400.0 * ct) * np.exp(-ct * 130.0)
+
+    # Harmonic beds distinguishing sections
+    wave += (0.06 * np.sin(2.0 * np.pi * 220.0 * t_arr)) * ((t_arr >= 0.0) & (t_arr < 12.0))
+    wave += (0.18 * np.sin(2.0 * np.pi * 261.6 * t_arr)) * ((t_arr >= 12.0) & (t_arr < 28.0))
+    buildup_env = np.clip((t_arr - 28.0) / 8.0, 0.0, 1.0)
+    wave += (0.15 + 0.25 * buildup_env) * np.sin(2.0 * np.pi * 329.6 * t_arr) * ((t_arr >= 28.0) & (t_arr < 36.0))
+    wave += (0.45 * np.sin(2.0 * np.pi * 440.0 * t_arr) + 0.25 * np.sin(2.0 * np.pi * 659.3 * t_arr)) * ((t_arr >= 36.0) & (t_arr < 52.0))
+    wave += (0.07 * np.sin(2.0 * np.pi * 220.0 * t_arr)) * ((t_arr >= 52.0) & (t_arr < 59.5))
+
+    t_b = 0.0
+    while t_b < 59.0:
+        pos = int(round(t_b * sr))
+        end = min(n_samps, pos + click_len)
+        if 36.0 <= t_b < 52.0:
+            wave[pos:end] += 0.70 * kick[: end - pos]
+            for sub in (0.25, 0.5, 0.75):
+                sp = int(round((t_b + sub * step) * sr))
+                se = min(n_samps, sp + click_len)
+                if se > sp:
+                    wave[sp:se] += 0.35 * hat[: se - sp]
+        elif 28.0 <= t_b < 36.0:
+            gain = 0.25 + 0.35 * ((t_b - 28.0) / 8.0)
+            wave[pos:end] += gain * kick[: end - pos]
+            sp = int(round((t_b + 0.5 * step) * sr))
+            se = min(n_samps, sp + click_len)
+            if se > sp:
+                wave[sp:se] += 0.22 * hat[: se - sp]
+        elif 12.0 <= t_b < 28.0:
+            wave[pos:end] += 0.25 * kick[: end - pos]
+        elif t_b < 12.0:
+            wave[pos:end] += 0.08 * hat[: end - pos]
+        t_b += step
+
+    syn_song = tmp_path / "structured_60s.ogg"
+    sf.write(str(syn_song), np.clip(wave, -0.95, 0.95), sr, format="OGG", subtype="VORBIS")
+
+    sections, smeta = analyze_song_structure(syn_song, bpm=bpm, backend="dsp")
+    assert len(sections) >= 3, f"Expected >=3 sections, got {sections}"
+    assert smeta["structure_backend"] == "dsp"
+    chorus_secs = [s for s in sections if s.label == "chorus"]
+    assert chorus_secs, f"Expected at least one chorus section in {sections}"
+    assert any(s.end_s > 38.0 and s.start_s < 50.0 for s in chorus_secs), chorus_secs
+
+    # 2. Bilingual deterministic rule planner (explicit 30-35s override + chorus + target_combo + rating)
+    zh_prompt = "整首約 1350 combo，難度 10.8，前奏輕鬆單蛇，30-35秒天地交互加16分疊鍵，副歌爆發反手雙蛇"
+    plan_zh = plan_chart_rule(zh_prompt, sections, song_duration_s=60.0)
+    assert plan_zh.target_combo == 1350, plan_zh
+    assert plan_zh.rating == 10.8, plan_zh
+    assert any(abs(s.start_s - 30.0) < 0.2 and abs(s.end_s - 35.0) < 0.2 and "sky_ground" in s.patterns and "jack_16th" in s.patterns and s.priority == 2 for s in plan_zh.segments), plan_zh.segments
+    assert any(s.label == "chorus" and "cross_hand" in s.patterns and "dual_arc" in s.patterns and s.density_scale > 1.1 for s in plan_zh.segments), plan_zh.segments
+
+    en_prompt = "Target 1200 combo, chill intro, 0:30-0:35 trill and chords, intense sky_ground on chorus"
+    plan_en = plan_chart_rule(en_prompt, sections, song_duration_s=60.0)
+    assert plan_en.target_combo == 1200
+    assert any(abs(s.start_s - 30.0) < 0.2 and abs(s.end_s - 35.0) < 0.2 and "trill" in s.patterns and "chords" in s.patterns for s in plan_en.segments), plan_en.segments
+
+    compiled = compile_timeline_segments(
+        plan_zh,
+        base_style="balanced",
+        base_biases=resolve_style_biases("balanced"),
+        song_duration_ms=60000.0,
+    )
+    assert len(compiled) >= 2
+    for i in range(1, len(compiled)):
+        assert compiled[i].start_ms >= compiled[i - 1].end_ms, compiled
+    seg_32 = [s for s in compiled if s.start_ms <= 32000 < s.end_ms]
+    assert len(seg_32) == 1 and "jack_16th" in seg_32[0].pattern_tags and seg_32[0].allow_fast_jacks
+
+    # 3. Mocked Qwen backend (verifies <think> stripping, fenced JSON parsing, schema validation & VRAM release)
+    fake_qwen_json = json.dumps({
+        "target_combo": 1420,
+        "rating": 11.0,
+        "diff_class": 2,
+        "global_style": "balanced",
+        "global_patterns": [],
+        "pattern_strength": 1.1,
+        "reasoning": "Mock Qwen plan placing sky_ground + jack_16th at 30-35s.",
+        "segments": [
+            {"start_s": 30.0, "end_s": 35.0, "label": "burst_30_35", "style": "stream", "patterns": ["sky_ground", "jack_16th"], "pattern_strength": 1.3, "density_scale": 1.3, "priority": 2},
+            {"start_s": 36.0, "end_s": 52.0, "label": "chorus", "style": "arc_heavy", "patterns": ["dual_arc", "cross_hand"], "pattern_strength": 1.2, "density_scale": 1.2, "priority": 1},
+        ],
+    })
+
+    class _FakeTokenizer:
+        eos_token_id = 2
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            return messages[-1]["content"]
+
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 5, 6]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return f"<think>Analyzing chorus timestamps...</think>\n```json\n{fake_qwen_json}\n```"
+
+    class _FakeQwenModel:
+        device = torch.device("cpu")
+
+        def to(self, dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            return torch.tensor([[1, 5, 6, 9, 10, 2]], dtype=torch.long)
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _FakeTokenizer()))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", classmethod(lambda cls, *a, **kw: _FakeQwenModel()))
+
+    qwen_plan = plan_chart_from_prompt(
+        zh_prompt,
+        sections,
+        song_duration_s=60.0,
+        bpm=bpm,
+        backend="qwen",
+        model_name="Qwen/Qwen2.5-3B-Instruct",
+        device="cpu",
+        fallback_to_rule=False,
+    )
+    assert qwen_plan.backend_used == "qwen"
+    assert qwen_plan.target_combo == 1420 and qwen_plan.rating == 11.0
+    assert len(qwen_plan.segments) == 2
+
+    # 4. Token-precision ArcaeaStateLogitsProcessor timeline test + O(1) incremental equivalence across 30s boundary
+    cfg = _make_arcaea_cfg()
+    tok = Tokenizer(cfg)
+    map_sos = tok.context_sos[ContextType.MAP]
+    scores_base = torch.zeros((1, tok.vocab_size_out), dtype=torch.float32)
+
+    qwen_tl = compile_timeline_segments(
+        qwen_plan,
+        base_style="balanced",
+        base_biases=resolve_style_biases("balanced"),
+        song_duration_ms=60000.0,
+    )
+    seq_cross_boundary = [
+        map_sos,
+        tok.encode(Event(EventType.TIME_SHIFT, 100)),
+        tok.encode(Event(EventType.CIRCLE)),
+        tok.encode(Event(EventType.MANIA_COLUMN, 2)),
+        tok.encode(Event(EventType.TIME_SHIFT, 106)),
+        tok.encode(Event(EventType.CIRCLE)),
+    ]
+    col2_id = tok.encode(Event(EventType.MANIA_COLUMN, 2))
+    proc_tl_inc = ArcaeaStateLogitsProcessor(tok, frame_time_ms=28000.0, timeline=qwen_tl, forbid_fast_jack_ms=95)
+    proc_tl_ref = ArcaeaStateLogitsProcessor(tok, frame_time_ms=28000.0, timeline=qwen_tl, forbid_fast_jack_ms=95)
+    out_before = None
+    for end_i in range(1, len(seq_cross_boundary) + 1):
+        out_before = proc_tl_inc(torch.tensor([seq_cross_boundary[:end_i]], dtype=torch.long), scores_base)
+    out_before_ref = proc_tl_ref(torch.tensor([seq_cross_boundary], dtype=torch.long), scores_base)
+    assert torch.allclose(out_before, out_before_ref), "O(1) incremental diverged before 30s boundary!"
+    assert out_before[0, col2_id].item() == -torch.inf, "Expected lane-2 fast jack masked outside 30-35s segment!"
+
+    seq_after = seq_cross_boundary + [
+        tok.encode(Event(EventType.MANIA_COLUMN, 3)),
+        tok.encode(Event(EventType.TIME_SHIFT, 300)),
+        tok.encode(Event(EventType.CIRCLE)),
+        tok.encode(Event(EventType.MANIA_COLUMN, 2)),
+        tok.encode(Event(EventType.TIME_SHIFT, 306)),
+        tok.encode(Event(EventType.CIRCLE)),
+    ]
+    out_after = None
+    for end_i in range(len(seq_cross_boundary) + 1, len(seq_after) + 1):
+        out_after = proc_tl_inc(torch.tensor([seq_after[:end_i]], dtype=torch.long), scores_base)
+    out_after_ref = ArcaeaStateLogitsProcessor(tok, frame_time_ms=28000.0, timeline=qwen_tl, forbid_fast_jack_ms=95)(
+        torch.tensor([seq_after], dtype=torch.long), scores_base
+    )
+    assert torch.allclose(out_after, out_after_ref), "O(1) incremental diverged after 30s boundary!"
+    assert out_after[0, col2_id].item() > 0.3, f"Expected lane-2 jack boosted inside 30-35s segment, got {out_after[0, col2_id].item()}"
+
+    # 5. _score_window_draft prefers draft matching 30-35s sky_ground + jack_16th inside a 26-42s window
+    evs_match = []
+    evs_plain = []
+    for k in range(18):
+        t_m = 30200 + k * 100
+        evs_plain.extend([Event(EventType.TIME_SHIFT, t_m), Event(EventType.CIRCLE), Event(EventType.MANIA_COLUMN, 1 + (k % 4))])
+        if k % 3 == 0:
+            evs_match.extend([Event(EventType.TIME_SHIFT, t_m), Event(EventType.CIRCLE), Event(EventType.MANIA_COLUMN, 2)])
+        elif k % 3 == 1:
+            evs_match.extend([Event(EventType.TIME_SHIFT, t_m), Event(EventType.CIRCLE), Event(EventType.MANIA_COLUMN, 2)])
+        else:
+            evs_match.extend([Event(EventType.TIME_SHIFT, t_m), Event(EventType.ARCTAP), Event(EventType.ARC_X, 10), Event(EventType.ARC_Y, 20)])
+    sc_kw = dict(
+        frame_time_ms=26000.0, lb_ms=0.0, win_end_ms=42000.0, win_energy=0.75,
+        win_onset_slice=None, energy_step_ms=250, target_attack_nps=5.5,
+        beat_ms=400.0, max_hold_ms=6000, initial_open_colors=set(), initial_open_holds={},
+        timeline=qwen_tl,
+    )
+    sc_m = ArcaeaChartGenerator._score_window_draft(evs_match, **sc_kw)
+    sc_p = ArcaeaChartGenerator._score_window_draft(evs_plain, **sc_kw)
+    assert sc_m > sc_p + 1.0, f"Expected timeline-matching draft ({sc_m:.3f}) > plain ({sc_p:.3f})"
+
+    # 6. Span-scoped AffPostprocessor preserves 16th jack inside [30000, 35000] while fixing jack at 10000ms
+    span_chart = AffChart(
+        header=AffHeader(audio_offset=0),
+        events=[
+            TimingEvent(0, 150.0, 4.0),
+            TapNote(10000, 2),
+            TapNote(10080, 2),
+            TapNote(32000, 2),
+            TapNote(32080, 2),
+        ],
+    )
+    cleaned_span = clean_aff_chart(
+        span_chart,
+        allow_fast_jacks=False,
+        allow_fast_jack_spans=[(30000, 35000)],
+        enforce_two_finger=True,
+    )
+    span_taps = {tp.time: tp.lane for tp in cleaned_span.events if isinstance(tp, TapNote)}
+    assert span_taps[10000] != span_taps[10080], f"Expected 10s jack outside span to be broken: {span_taps}"
+    assert span_taps[32000] == span_taps[32080], f"Expected 32s jack inside span to be preserved: {span_taps}"
+
+    tl_adh, tl_rep = evaluate_timeline_adherence(cleaned_span, qwen_tl, base_target_atk_nps=5.0)
+    assert len(tl_rep) == len(qwen_tl) and isinstance(tl_adh, float)
+
+    # 7. CLI --plan-only + --plan-json --dry-run + Colab notebook prompt UI check
+    plan_file = tmp_path / "saved_plan.json"
+    sr_script = Path(__file__).resolve().parent / "sample_and_rerank.py"
+    subprocess.run(
+        [
+            sys.executable, str(sr_script),
+            "--audio", str(syn_song),
+            "--bpm", "150",
+            "--prompt", zh_prompt,
+            "--planner-backend", "rule",
+            "--save-plan-json", str(plan_file),
+            "--plan-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert plan_file.is_file()
+    loaded_p = ChartPlan.from_dict(json.loads(plan_file.read_text(encoding="utf-8")))
+    assert loaded_p.target_combo == 1350 and len(loaded_p.segments) >= 2
+
+    seed_aff = tmp_path / "seed_60s.aff"
+    seed_aff.write_text(
+        "AudioOffset:0\n-\ntiming(0,150.00,4.00);\n"
+        + "\n".join(f"({1000 + i * 400},{1 + (i % 4)});" for i in range(120))
+        + "\n",
+        encoding="utf-8",
+    )
+    dry_log = tmp_path / "dry_plan_rerank.json"
+    subprocess.run(
+        [
+            sys.executable, str(sr_script),
+            "--audio", str(syn_song),
+            "--bpm", "150",
+            "--plan-json", str(plan_file),
+            "--dry-run",
+            "--seed-aff", str(seed_aff),
+            "--num-candidates", "2",
+            "--output-dir", str(tmp_path / "dry_plan_out"),
+            "--log-path", str(dry_log),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    dry_meta = json.loads(dry_log.read_text(encoding="utf-8"))
+    assert dry_meta["target_combo"] == 1350
+    assert len(dry_meta["compiled_timeline"]) >= 2
+    assert len(dry_meta["candidates"][0]["timeline_report"]) >= 2
+
+    proj_root = Path(__file__).resolve().parents[2]
+    for nb_name in ("arccreate_ai_chart_en.ipynb", "arccreate_ai_chart_zh.ipynb"):
+        c7 = "".join(json.loads((proj_root / "colab" / nb_name).read_text(encoding="utf-8"))["cells"][-1]["source"])
+        assert "CHART_PROMPT =" in c7
+        assert "PLANNER_BACKEND =" in c7
+        assert "PLANNER_MODEL =" in c7
+        assert "PLAN_ONLY =" in c7
+        assert '"--prompt"' in c7
+
+
+def test_qwen_guardrails_closed_loop_combo_adaptive_speedup_and_inpainting(tmp_path: Path, monkeypatch):
+    """Verify Qwen timestamp/pattern guardrails, DSP high-energy contrast, closed-loop combo, adaptive resampling, and section inpainting."""
+    import json
+    import numpy as np
+    import soundfile as sf
+    import transformers
+    from osuT5.osuT5.dataset.aff_parser import (
+        AffChart,
+        AffHeader,
+        AffParser,
+        ArcNote,
+        HoldNote,
+        TapNote,
+        TimingEvent,
+        TimingGroup,
+        estimate_arcaea_combo,
+        parse_aff_file,
+        serialize_aff,
+    )
+    from osuT5.osuT5.event import ContextType, Event, EventType
+    from osuT5.osuT5.inference.aff_postprocessor import (
+        clean_aff_chart,
+        extract_prefix_subchart,
+        splice_inpainted_chart,
+    )
+    from osuT5.osuT5.inference.aff_validator import validate_aff
+    from osuT5.osuT5.inference.arcaea_generator import (
+        ArcaeaChartGenerator,
+        ArcaeaGenerationConfig,
+        ArcaeaStateLogitsProcessor,
+    )
+    from osuT5.osuT5.inference.audio_structure import SongSection, analyze_song_structure
+    from osuT5.osuT5.inference.chart_planner import (
+        parse_time_to_seconds,
+        plan_chart_from_prompt,
+    )
+    from osuT5.osuT5.tokenizer import Tokenizer
+
+    # 1. Exact Qwen3B guardrail regression:
+    #    "1分33秒至1分37秒" -> 93.0-97.0s (NOT 133.0-137.0s!), strip 5 hallucinated arc tags, enforce stream + trill!
+    assert abs(parse_time_to_seconds("1分33秒") - 93.0) < 1e-6
+    assert abs(parse_time_to_seconds("1:37.5") - 97.5) < 1e-6
+    assert abs(parse_time_to_seconds("42.5s") - 42.5) < 1e-6
+
+    buggy_qwen_json = json.dumps({
+        "target_combo": 1800,
+        "rating": 11.0,
+        "diff_class": 2,
+        "global_style": "balanced",
+        "global_patterns": ["cross_hand", "chords", "dual_arc", "slam_arc", "oob_arc"],
+        "pattern_strength": 1.0,
+        "reasoning": "Hallucinated 133s-137s and 5 arc tags.",
+        "segments": [
+            {
+                "start_s": 133.0,
+                "end_s": 137.0,
+                "label": "climax",
+                "style": "balanced",
+                "patterns": ["cross_hand", "chords", "dual_arc", "slam_arc", "oob_arc"],
+                "pattern_strength": 1.0,
+                "density_scale": 1.2,
+                "priority": 2,
+            }
+        ],
+    })
+
+    class _BuggyQwenTok:
+        eos_token_id = 2
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kw):
+            return messages[-1]["content"]
+
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 5, 6]], dtype=torch.long)}
+
+        def decode(self, ids, skip_special_tokens=True):
+            return buggy_qwen_json
+
+    class _BuggyQwenModel:
+        device = torch.device("cpu")
+
+        def to(self, dev):
+            return self
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            return torch.tensor([[1, 5, 6, 9, 10, 2]], dtype=torch.long)
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", classmethod(lambda cls, *a, **kw: _BuggyQwenTok()))
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", classmethod(lambda cls, *a, **kw: _BuggyQwenModel()))
+
+    mock_sections = [
+        SongSection(0.0, 6.7, "intro", 0.0, 0.0),
+        SongSection(6.7, 28.0, "verse", 0.71, 0.80),
+        SongSection(28.0, 83.2, "chorus", 0.94, 1.00),
+        SongSection(83.2, 90.0, "bridge", 0.58, 0.61),
+        SongSection(90.0, 166.4, "chorus", 0.96, 1.00, is_climax=True),
+        SongSection(166.4, 172.8, "outro", 0.35, 0.28),
+    ]
+    fixed_plan = plan_chart_from_prompt(
+        "整首約 1800 combo，以連打為主，1分33秒至1分37秒有大量連打，",
+        mock_sections,
+        song_duration_s=175.9,
+        bpm=257.0,
+        backend="qwen",
+        model_name="Qwen/Qwen2.5-3B-Instruct",
+        device="cpu",
+        fallback_to_rule=False,
+    )
+    assert fixed_plan.target_combo == 1800
+    assert fixed_plan.global_style == "stream", f"Expected guardrail to restore stream, got {fixed_plan.global_style}"
+    assert fixed_plan.global_patterns == ["trill"], f"Expected guardrail to strip 5 arc tags & keep trill, got {fixed_plan.global_patterns}"
+    assert len(fixed_plan.segments) == 1
+    seg0 = fixed_plan.segments[0]
+    assert abs(seg0.start_s - 93.0) < 0.1 and abs(seg0.end_s - 97.0) < 0.1, f"Expected 93-97s, got {seg0}"
+    assert seg0.patterns == ["trill"], f"Expected segment patterns=['trill'], got {seg0.patterns}"
+    assert seg0.style == "stream" and seg0.density_scale >= 1.25 and seg0.priority == 2
+
+    # 1b. DSP structure on sustained loud track with silent edges should not mark all interior sections as chorus
+    sr = 16000
+    dur_loud = 96.0
+    n_s = int(dur_loud * sr)
+    t_ax = np.arange(n_s, dtype=np.float32) / sr
+    loud_wave = np.zeros(n_s, dtype=np.float32)
+    loud_wave += 0.55 * np.sin(2.0 * np.pi * 440.0 * t_ax) * ((t_ax >= 6.0) & (t_ax < 36.0))
+    loud_wave += 0.32 * np.sin(2.0 * np.pi * 330.0 * t_ax) * ((t_ax >= 36.0) & (t_ax < 54.0))
+    loud_wave += 0.65 * np.sin(2.0 * np.pi * 523.25 * t_ax) * ((t_ax >= 54.0) & (t_ax < 88.0))
+    loud_wave += 0.12 * np.sin(2.0 * np.pi * 220.0 * t_ax) * ((t_ax >= 88.0) & (t_ax < 95.5))
+    for tb_i in range(24, 352):
+        pos = int(round((tb_i * 0.25) * sr))
+        end = min(n_s, pos + 400)
+        amp = 0.22 if 36.0 <= tb_i * 0.25 < 54.0 else 0.50
+        loud_wave[pos:end] += amp * np.exp(-np.arange(end - pos, dtype=np.float32) / 100.0)
+    loud_ogg = tmp_path / "loud_speedcore.ogg"
+    sf.write(str(loud_ogg), np.clip(loud_wave, -0.95, 0.95), sr, format="OGG", subtype="VORBIS")
+    secs_loud, _ = analyze_song_structure(loud_ogg, bpm=240.0, backend="dsp")
+    chorus_cnt = sum(1 for s in secs_loud if s.label == "chorus")
+    assert 1 <= chorus_cnt <= 3, f"Expected capped chorus count 1..3 on sustained loud song, got {secs_loud}"
+    assert any(s.label in ("verse", "bridge", "buildup") for s in secs_loud), secs_loud
+
+    # 2. Closed-loop combo estimation (including BPM >= 255 rule), combo_pressure logits, and draft combo scoring
+    cfg = _make_arcaea_cfg()
+    tok = Tokenizer(cfg)
+    parser = AffParser(cfg, tok)
+    for test_bpm in (150.0, 257.0):
+        c_chart = AffChart(
+            header=AffHeader(audio_offset=0),
+            events=[
+                TimingEvent(0, test_bpm, 4.0),
+                TapNote(1000, 1),
+                TapNote(1200, 2),
+                HoldNote(2000, 4000, 3),
+                ArcNote(5000, 7000, 0.0, 1.0, "s", 1.0, 1.0, 0, "none", "false"),
+            ],
+        )
+        c_evs, _ = parser.parse(c_chart, emit_traces=False)
+        est_c, est_a = ArcaeaChartGenerator._estimate_events_combo(c_evs, c_chart.root_timings(), 0.0, 10000.0)
+        true_c = estimate_arcaea_combo(c_chart)
+        assert est_c == true_c and est_a == 2, f"BPM={test_bpm}: event est_combo={est_c} vs aff {true_c}"
+
+    map_sos = tok.context_sos[ContextType.MAP]
+    in_ts = torch.tensor([[map_sos, tok.encode(Event(EventType.TIME_SHIFT, 100))]], dtype=torch.long)
+    scores_z = torch.zeros((1, tok.vocab_size_out), dtype=torch.float32)
+    cid = tok.event_start[EventType.CIRCLE]
+    aid = tok.event_start[EventType.ARCTAP]
+    out_zero = ArcaeaStateLogitsProcessor(tok, combo_pressure=0.0)(in_ts, scores_z)
+    out_pos = ArcaeaStateLogitsProcessor(tok, combo_pressure=0.6)(in_ts, scores_z)
+    out_neg = ArcaeaStateLogitsProcessor(tok, combo_pressure=-0.6)(in_ts, scores_z)
+    assert out_pos[0, cid].item() > out_zero[0, cid].item() + 0.2
+    assert out_pos[0, aid].item() > out_zero[0, aid].item() + 0.1
+    assert out_neg[0, cid].item() < out_zero[0, cid].item() - 0.15
+
+    dense_evs = []
+    for k in range(80):
+        dense_evs.extend([Event(EventType.TIME_SHIFT, 1000 + k * 150), Event(EventType.CIRCLE), Event(EventType.MANIA_COLUMN, 1 + (k % 4))])
+    sparse_evs = []
+    for k in range(20):
+        sparse_evs.extend([Event(EventType.TIME_SHIFT, 1000 + k * 600), Event(EventType.CIRCLE), Event(EventType.MANIA_COLUMN, 1 + (k % 4))])
+    sc_dense, clean_dense = ArcaeaChartGenerator._score_window_draft_detailed(
+        dense_evs, frame_time_ms=0.0, lb_ms=0.0, win_end_ms=14000.0, win_energy=0.80,
+        win_onset_slice=None, energy_step_ms=250, target_attack_nps=6.0, beat_ms=300.0,
+        max_hold_ms=6000, initial_open_colors=set(), initial_open_holds={},
+        win_target_combo=80.0, timings=[TimingEvent(0, 200.0, 4.0)],
+    )
+    sc_sparse, clean_sparse = ArcaeaChartGenerator._score_window_draft_detailed(
+        sparse_evs, frame_time_ms=0.0, lb_ms=0.0, win_end_ms=14000.0, win_energy=0.80,
+        win_onset_slice=None, energy_step_ms=250, target_attack_nps=6.0, beat_ms=300.0,
+        max_hold_ms=6000, initial_open_colors=set(), initial_open_holds={},
+        win_target_combo=80.0, timings=[TimingEvent(0, 200.0, 4.0)],
+    )
+    assert sc_dense > sc_sparse + 2.0 and clean_dense and not clean_sparse
+
+    # 3. Two-stage Adaptive Window Resampling verifies Stage-1 early exit & Stage-2 fallback
+    tiny_vw = VarWhisperConfig(
+        d_model=64, encoder_layers=1, decoder_layers=1,
+        encoder_attention_heads=4, decoder_attention_heads=4,
+        encoder_ffn_dim=128, decoder_ffn_dim=128, num_mel_bins=64, tie_word_embeddings=False,
+    )
+    monkeypatch.setattr(VarWhisperConfig, "from_pretrained", classmethod(lambda cls, *a, **kw: tiny_vw))
+    tiny_model = _get_model(cfg, tok, dtype=torch.float32, attn_implementation="sdpa")
+    gen = ArcaeaChartGenerator(tiny_model, tok, src_seq_len=512, tgt_seq_len=256)
+
+    clean_rel_toks: list[int] = []
+    for k in range(18):
+        clean_rel_toks.extend([
+            tok.encode(Event(EventType.TIME_SHIFT, 20 + k * 20)),
+            tok.encode(Event(EventType.CIRCLE)),
+            tok.encode(Event(EventType.MANIA_COLUMN, 1 + (k % 4))),
+        ])
+    dirty_rel_toks = [
+        tok.encode(Event(EventType.TIME_SHIFT, 20)),
+        tok.encode(Event(EventType.ARC_START)),
+        tok.encode(Event(EventType.ARC_COLOR, 0)),
+        tok.encode(Event(EventType.TIME_SHIFT, 40)),
+        tok.encode(Event(EventType.ARC_START)),
+        tok.encode(Event(EventType.ARC_COLOR, 0)),
+    ]
+
+    recorded_bsz_fast: list[int] = []
+
+    def _fake_batch_clean(enc_h, prompt_ids, *, batch_size=1, **kw):
+        recorded_bsz_fast.append(batch_size)
+        return [list(clean_rel_toks) for _ in range(batch_size)]
+
+    monkeypatch.setattr(gen, "_generate_window_context_batch", _fake_batch_clean)
+    cfg_fast = ArcaeaGenerationConfig(
+        rating=10.0, bpm=150.0, window_samples=4, adaptive_window_samples=True,
+        adaptive_score_threshold=-2.0, max_windows=2, seed=7,
+    )
+    gen.generate_candidates(loud_ogg, cfg_fast, num_candidates=1, verbose=False)
+    assert recorded_bsz_fast == [1, 1], f"Expected 1st-pass adaptive accept [1, 1], got {recorded_bsz_fast}"
+
+    recorded_bsz_fb: list[int] = []
+
+    def _fake_batch_fallback(enc_h, prompt_ids, *, batch_size=1, **kw):
+        recorded_bsz_fb.append(batch_size)
+        if batch_size == 1:
+            return [list(dirty_rel_toks)]
+        return [list(clean_rel_toks) for _ in range(batch_size)]
+
+    monkeypatch.setattr(gen, "_generate_window_context_batch", _fake_batch_fallback)
+    cfg_fb = ArcaeaGenerationConfig(
+        rating=10.0, bpm=150.0, window_samples=4, adaptive_window_samples=True,
+        adaptive_score_threshold=0.0, max_windows=1, energy_guidance=False, seed=8,
+    )
+    gen.generate_candidates(loud_ogg, cfg_fb, num_candidates=1, verbose=False)
+    assert recorded_bsz_fb == [1, 3], f"Expected Stage-1 probe [1] then Stage-2 [3], got {recorded_bsz_fb}"
+
+    # 4. Chart Section Inpainting: splicing boundaries, stream-span protection, targeted 1-window encode, CLI --dry-run, Colab UI
+    base_chart = AffChart(
+        header=AffHeader(audio_offset=15),
+        events=[
+            TimingEvent(0, 150.0, 4.0),
+            TimingEvent(20000, 180.0, 4.0),
+            TapNote(5000, 1),
+            HoldNote(9000, 12000, 2),
+            ArcNote(9200, 11200, 0.0, 1.0, "s", 0.0, 1.0, 0, "none", "false"),
+            TapNote(12500, 4),
+            ArcNote(14500, 16500, 1.0, 0.0, "s", 1.0, 0.0, 1, "none", "false"),
+            TapNote(18000, 3),
+            TimingGroup(attributes="noinput", events=[ArcNote(10000, 15000, 0.5, 0.5, "s", 0.5, 0.5, 0, "none", "true")]),
+        ],
+    )
+    prefix_sub = extract_prefix_subchart(base_chart, 6500, 10000)
+    assert any(isinstance(e, HoldNote) and e.start_time == 9000 and e.end_time == 10000 for e in prefix_sub.events)
+
+    infill_chart = AffChart(
+        header=AffHeader(audio_offset=0),
+        events=[
+            TimingEvent(0, 150.0, 4.0),
+            TapNote(11000, 2),
+            TapNote(11200, 3),
+            TapNote(11400, 2),
+            TapNote(14000, 1),
+        ],
+    )
+    spliced_chart, _ = splice_inpainted_chart(base_chart, infill_chart, 10000, 15000)
+    assert spliced_chart.header.audio_offset == 15
+    assert len(spliced_chart.root_timings()) == 2
+    assert any(isinstance(e, TimingGroup) and e.is_noinput for e in spliced_chart.events)
+    sp_taps = sorted((e.time, e.lane) for e in spliced_chart.events if isinstance(e, TapNote))
+    assert (5000, 1) in sp_taps and (18000, 3) in sp_taps
+    assert not any(t == 12500 for t, _ in sp_taps), sp_taps
+    assert (11000, 2) in sp_taps and (14000, 1) in sp_taps
+    sp_holds = [(h.start_time, h.end_time, h.lane) for h in spliced_chart.events if isinstance(h, HoldNote)]
+    assert (9000, 10000, 2) in sp_holds, sp_holds
+    sp_arcs = [a for a in spliced_chart.events if isinstance(a, ArcNote) and a.is_solid]
+    pre_a = [a for a in sp_arcs if a.start_time == 9200]
+    assert len(pre_a) == 1 and pre_a[0].end_time == 10000 and abs(pre_a[0].x_end - 0.40) < 0.02 and abs(pre_a[0].y_end - 0.40) < 0.02
+    suf_a = [a for a in sp_arcs if a.end_time == 16500]
+    assert len(suf_a) == 1 and suf_a[0].start_time == 15000
+    assert validate_aff(spliced_chart, strict_two_finger=True).is_playable
+
+    fast_stream_chart = AffChart(
+        header=AffHeader(audio_offset=0),
+        events=[TimingEvent(0, 200.0, 4.0)] + [TapNote(10000 + i * 75, 1 + (i % 4)) for i in range(44)],
+    )
+    cleaned_prot = clean_aff_chart(
+        fast_stream_chart,
+        target_rating=10.2,
+        arcaeaify_4k_streams=False,
+        preserve_fast_stream_spans=[(10000, 15000)],
+    )
+    assert len([e for e in cleaned_prot.events if isinstance(e, TapNote)]) == 44
+
+    _, t_frames, _, _ = gen.prepare_targeted_audio_windows(loud_ogg, span_start_ms=20000.0, span_end_ms=22000.0, context_ms=1000.0)
+    assert t_frames.shape[0] == 1, f"Expected 1 targeted audio window for 2s inpaint, got {t_frames.shape[0]}"
+    monkeypatch.setattr(gen, "_generate_window_context_batch", _fake_batch_clean)
+    infill_cands, inp_timings = gen.generate_inpaint_candidates(
+        loud_ogg,
+        base_chart,
+        inpaint_start_ms=10000,
+        inpaint_end_ms=12000,
+        gen_cfg=ArcaeaGenerationConfig(rating=10.5, style="stream", window_samples=2, seed=11),
+        num_candidates=1,
+        context_ms=1000,
+        verbose=False,
+    )
+    assert len(infill_cands) == 1 and len(inp_timings) == 2
+    infill_ts = [ev.value for ev in infill_cands[0] if ev.type == EventType.TIME_SHIFT]
+    assert all(10000 <= t <= 12000 for t in infill_ts), infill_ts
+
+    base_aff_path = tmp_path / "base_for_inpaint.aff"
+    base_aff_path.write_text(serialize_aff(base_chart), encoding="utf-8")
+    inpaint_log = tmp_path / "inpaint_dry.json"
+    sr_script = Path(__file__).resolve().parent / "sample_and_rerank.py"
+    subprocess.run(
+        [
+            sys.executable, str(sr_script),
+            "--audio", str(loud_ogg),
+            "--inpaint-aff", str(base_aff_path),
+            "--inpaint-start", "0:10",
+            "--inpaint-end", "0:15",
+            "--dry-run",
+            "--num-candidates", "2",
+            "--output-dir", str(tmp_path / "inpaint_out"),
+            "--log-path", str(inpaint_log),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    inp_meta = json.loads(inpaint_log.read_text(encoding="utf-8"))
+    assert inp_meta["inpaint_span_s"] == [10.0, 15.0]
+    assert (tmp_path / "inpaint_out" / "2.aff").is_file()
+    out_parsed = parse_aff_file(tmp_path / "inpaint_out" / "2.aff")
+    assert out_parsed.header.audio_offset == 15
+
+    proj_root = Path(__file__).resolve().parents[2]
+    for nb_name in ("arccreate_ai_chart_en.ipynb", "arccreate_ai_chart_zh.ipynb"):
+        c7 = "".join(json.loads((proj_root / "colab" / nb_name).read_text(encoding="utf-8"))["cells"][-1]["source"])
+        assert "ADAPTIVE_WINDOW_SAMPLES =" in c7
+        assert "CLOSED_LOOP_COMBO =" in c7
+        assert "INPAINT_AFF_PATH =" in c7
+        assert "INPAINT_START =" in c7
+        assert "INPAINT_END =" in c7
+
+    # 5. Local RTX GPU Gradio Web UI helpers + launcher checks
+    import importlib.util
+
+    webui_path = Path(__file__).resolve().parent / "local_webui.py"
+    spec = importlib.util.spec_from_file_location("local_webui_test_mod_gh", webui_path)
+    assert spec is not None and spec.loader is not None
+    wmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wmod)
+
+    fake_ckpt_root = tmp_path / "fake_proj"
+    fake_lora = fake_ckpt_root / "checkpoints" / "checkpoint_3" / "lora"
+    fake_lora.mkdir(parents=True)
+    (fake_lora / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (fake_lora / "adapter_model.safetensors").write_bytes(b"1234")
+    found_ckpts = wmod.discover_checkpoints(fake_ckpt_root)
+    assert len(found_ckpts) == 1 and found_ckpts[0].endswith("checkpoint_3")
+    assert "PyTorch" in wmod.detect_gpu_banner() or "GPU" in wmod.detect_gpu_banner() or "CPU" in wmod.detect_gpu_banner()
+    gen_cmd = wmod.build_generation_command(
+        python_exe=sys.executable,
+        audio_path=loud_ogg,
+        checkpoint_dir=fake_lora.parent,
+        output_dir=tmp_path / "w_out",
+        log_path=tmp_path / "w_log.json",
+        rating=11.0,
+        target_combo="1800",
+        prompt="整首約 1800 combo，以連打為主",
+        planner_backend="rule",
+        patterns=["trill"],
+    )
+    assert "--target-combo" in gen_cmd and "1800" in gen_cmd and "--patterns" in gen_cmd
+    inp_cmd = wmod.build_inpaint_command(
+        python_exe=sys.executable,
+        audio_path=loud_ogg,
+        inpaint_aff=base_aff_path,
+        inpaint_start="1:33",
+        inpaint_end="1:37",
+        checkpoint_dir=fake_lora.parent,
+        output_dir=tmp_path / "w_inp_out",
+        log_path=tmp_path / "w_inp_log.json",
+    )
+    assert "--inpaint-aff" in inp_cmd and "1:33" in inp_cmd and "1:37" in inp_cmd
+    assert "生成結果摘要" in wmod.parse_rerank_summary(inpaint_log)
+    assert "譜面健檢報告" in wmod.inspect_chart_aff(base_aff_path, rating=10.5)
+    assert (proj_root / "start_webui.bat").is_file() and "local_webui.py" in (proj_root / "start_webui.bat").read_text(encoding="utf-8")
+    assert (proj_root / "start_webui.sh").is_file() and "local_webui.py" in (proj_root / "start_webui.sh").read_text(encoding="utf-8")

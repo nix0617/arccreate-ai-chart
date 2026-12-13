@@ -3,6 +3,7 @@
 [English](README.md) | **繁體中文**
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/nix0617/arccreate-ai-chart/blob/main/colab/arccreate_ai_chart_zh.ipynb)
+[![YouTube 示範影片](https://img.shields.io/badge/YouTube-Demo%20%E7%A4%BA%E7%AF%84%E5%BD%B1%E7%89%87-red?logo=youtube&logoColor=white)](https://youtu.be/IZ-NMsnKlSY)
 
 基於 [Mapperatorinator](https://github.com/OliBomby/Mapperatorinator)（`OliBomby/Mapperatorinator-v32`，MIT 授權）擴展的 **ArcCreate（`.aff` 格式）** AI 自動寫譜與 LoRA 微調專案。支援 **Google Colab (T4 / L4 / A100)** 與 **本機 NVIDIA CUDA GPU（Windows / Linux / WSL2）** 及 Apple Silicon (MPS)。
 
@@ -12,6 +13,14 @@
 > - **本專案不包含、亦不聲稱使用任何官方資料集、音訊、受版權保護之譜面檔案或預訓練 LoRA 權重**。
 > - 使用者必須**自備資料集（BYOD）**——僅限使用你自己的原創譜面或已取得合法授權之社群 `.aff` + 音檔進行訓練。
 > - 本專案為支援社群 **ArcCreate** `.aff` 格式之獨立開源工具，**與 lowiro 無任何關聯、贊助或授權關係**。
+
+---
+
+## 示範影片 (Demo Video)
+
+[![ArcCreate AI 譜面生成器示範影片](https://img.youtube.com/vi/IZ-NMsnKlSY/hqdefault.jpg)](https://youtu.be/IZ-NMsnKlSY)
+
+> 點擊上方縮圖，或直接前往 YouTube 觀看：[https://youtu.be/IZ-NMsnKlSY](https://youtu.be/IZ-NMsnKlSY)
 
 ---
 
@@ -151,7 +160,17 @@ python train.py --config-name arcaea_lora_v32_colab_highdiff \
 
 ---
 
-## 本機命令列生譜（Inference CLI）
+## 本機 GPU 生譜（網頁介面或命令列）
+
+### 方式 A：一鍵本機網頁工作台（推薦 Windows / RTX 5060 用戶）
+把訓練好的 LoRA checkpoint（例如 `checkpoint_3/`，內含 `lora/` 與 `custom_checkpoint_0.pkl`）放進 `checkpoints/` 資料夾，直接**雙擊 `start_webui.bat`**（Windows）或執行 **`./start_webui.sh`**（Linux / macOS）。
+
+瀏覽器會自動開啟 `http://127.0.0.1:7860`，提供三大功能分頁：
+- **全曲生成**：拖曳音檔、下拉與複選 9 種配置、即時預覽分段排程 JSON、閉環目標物量控制、自適應重抽提速與一鍵開啟輸出資料夾。
+- **局部重繪（5–15 秒）**：一鍵把剛生成的譜或任意原譜送入局部重繪，只改寫指定時間段（如 `1:33`–`1:37`）。
+- **譜面健檢**：免 GPU 快速檢查任意 `.aff` 譜面的物量、雙指可玩性與手感指標。
+
+### 方式 B：命令列生譜（`sample_and_rerank.py`）
 
 使用 `workspace/scripts/sample_and_rerank.py` 從任意 `.ogg`、`.wav`、`.flac` 或 `.mp3` 音檔生成譜面：
 
@@ -184,8 +203,60 @@ python workspace/scripts/sample_and_rerank.py \
   - `oob_arc`（`出界蛇`）— 大幅度出界跨屏蛇
   - `hold_tech`（`鎖手長條`）— 長條鎖手搭配單手打擊
 - `--reference-aff /path/to/ref.aff`：指定任一 `.aff` 譜面作為風格參考（請勿傳入音檔）。
+- `--target-combo 1800`：啟用**逐視窗閉環物量控制**，動態追蹤已生成物量與剩餘歌曲權重，精準逼近目標 combo（加 `--no-closed-loop-combo` 可停用）。
+- `--window-samples 4` 搭配**自適應重抽提速（預設開啟）**：首稿乾淨達標即直接接受，僅對困難／高潮視窗批次重抽，Colab T4 提速約 3–4 倍（加 `--no-adaptive-samples` 可改為逐視窗全量重抽）。
 - `--max-hold-ms 6000`：長條最大長度上限（毫秒）。
 - `--allow-multifinger`：關閉嚴格雙指限制（若要生成特殊四押譜）。
+
+### 局部重繪模式（Chart Section Inpainting，10–25 秒精準改寫指定區間）
+
+完整保留原 `.aff` 譜面的其餘部分（包含 BPM 變速、Timing、`noinput` 特效與前後音符），僅針對指定時間區間（`--inpaint-start` 至 `--inpaint-end`）參考前文無縫重寫：
+
+```bash
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --checkpoint-dir Mapperatorinator-main/osuT5/logs/<run>/checkpoints/checkpoint_latest \
+  --inpaint-aff /path/to/existing_2.aff \
+  --inpaint-start "1:33" \
+  --inpaint-end "1:37" \
+  --style stream \
+  --patterns "trill" \
+  --rating 11.0 \
+  --num-candidates 1 \
+  --output-dir workspace/outputs/my_inpainted_chart
+```
+*（時間格式支援秒數 `93`、分秒 `1:33` 或中文 `1分33秒`；跨邊界的長條與蛇會自動精準切分銜接。）*
+
+### 自然語言分段編排器（免重訓：自動副歌偵測 ＋ 千問 Qwen 時間軸控制）
+
+你可以直接用中文或英文描述整首目標物量（combo）、各音樂段落（前奏／主歌／過渡／副歌／橋段／尾奏）與指定秒數（如 `30-35秒`）的配置。程式會自動切出歌曲結構、以開源千問（Qwen）生成結構化 JSON 排程（完成後立即釋放顯存再載入寫譜模型），並在推論時精準依時間軸動態切換配置與視窗評分：
+
+```bash
+# 先預覽歌曲自動偵測的副歌時間段與 Qwen 產生的 JSON 排程（不執行生譜，幾秒完成）：
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --prompt "整首約 1350 combo，前奏輕鬆單蛇，30-35秒天地交互加16分疊鍵，副歌爆發反手雙蛇" \
+  --planner-backend qwen \
+  --planner-model Qwen/Qwen2.5-3B-Instruct \
+  --save-plan-json workspace/logs/my_plan.json \
+  --plan-only
+
+# 直接依自然語言指令生譜（或改傳 --plan-json workspace/logs/my_plan.json 使用手動微調過的排程）：
+python workspace/scripts/sample_and_rerank.py \
+  --audio /path/to/song.ogg \
+  --checkpoint-dir Mapperatorinator-main/osuT5/logs/<run>/checkpoints/checkpoint_latest \
+  --prompt "整首約 1350 combo，前奏輕鬆單蛇，30-35秒天地交互加16分疊鍵，副歌爆發反手雙蛇" \
+  --planner-backend qwen \
+  --planner-model Qwen/Qwen2.5-3B-Instruct \
+  --output-dir workspace/outputs/my_directed_chart
+```
+
+編排器模式選項：
+- `--planner-backend qwen`：本機／Colab 執行開源千問（預設 `Qwen/Qwen2.5-3B-Instruct`，可切換 `Qwen/Qwen2.5-7B-Instruct` 或 `Qwen/Qwen3-4B`，加 `--planner-4bit` 可啟用 4-bit 量化）。
+- `--planner-backend openai_compat --planner-api-base http://localhost:11434/v1 --planner-model qwen2.5:7b`：串接本機 Ollama、vLLM、LM Studio 或任意 OpenAI 相容 API。
+- `--planner-backend rule`：零顯存、免下載權重的即時中英文規則解析模式。
+- `--structure-backend auto|dsp|allin1`：預設使用內建無額外權重的小節級 DSP 段落分析（若環境已安裝 `allin1` 會自動啟用）。
+- `--plan-json path/to/plan.json`：直接載入並微調現有 JSON 分段排程檔。
 
 執行完成後會在 `--output-dir` 匯出乾淨的 `2.aff`（或對應難度編號）與 `base.ogg`（或原音檔），直接放入 ArcCreate 即可試玩。
 

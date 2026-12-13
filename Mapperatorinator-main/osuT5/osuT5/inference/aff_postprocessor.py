@@ -101,6 +101,9 @@ class AffPostprocessor:
         arcaeaify_4k_streams: bool = True,
         allow_fast_jacks: bool = False,
         preserve_cross_hand: bool = False,
+        allow_fast_jack_spans: Optional[list[tuple[int, int]]] = None,
+        preserve_cross_hand_spans: Optional[list[tuple[int, int]]] = None,
+        preserve_fast_stream_spans: Optional[list[tuple[int, int]]] = None,
         enforce_two_finger: bool = True,
         max_fingers: int = 2,
         release_margin_ms: int = 15,
@@ -134,10 +137,38 @@ class AffPostprocessor:
         self.arcaeaify_4k_streams = arcaeaify_4k_streams
         self.allow_fast_jacks = allow_fast_jacks
         self.preserve_cross_hand = preserve_cross_hand
+        self.allow_fast_jack_spans: tuple[tuple[int, int], ...] = (
+            tuple((int(s), int(e)) for s, e in allow_fast_jack_spans)
+            if allow_fast_jack_spans
+            else ()
+        )
+        self.preserve_cross_hand_spans: tuple[tuple[int, int], ...] = (
+            tuple((int(s), int(e)) for s, e in preserve_cross_hand_spans)
+            if preserve_cross_hand_spans
+            else ()
+        )
+        self.preserve_fast_stream_spans: tuple[tuple[int, int], ...] = (
+            tuple((int(s), int(e)) for s, e in preserve_fast_stream_spans)
+            if preserve_fast_stream_spans
+            else ()
+        )
         self.enforce_two_finger = enforce_two_finger
         self.max_fingers = max(1, int(max_fingers))
         self.release_margin_ms = max(0, int(release_margin_ms))
         self.chord_window_ms = max(0, int(chord_window_ms))
+
+    def _allow_fast_jacks_at(self, t_ms: int) -> bool:
+        if self.allow_fast_jacks:
+            return True
+        return any(s <= t_ms <= e for s, e in self.allow_fast_jack_spans)
+
+    def _preserve_cross_hand_at(self, t_ms: int) -> bool:
+        if self.preserve_cross_hand:
+            return True
+        return any(s <= t_ms <= e for s, e in self.preserve_cross_hand_spans)
+
+    def _preserve_fast_stream_at(self, t_ms: int) -> bool:
+        return any(s <= t_ms <= e for s, e in self.preserve_fast_stream_spans)
 
     def clean_chart(self, chart: AffChart) -> AffChart:
         """Apply AST-level silence-tail, ArcTap, zombie-hold, arc-continuity, collision, 1-hand ergonomics, rating moderation, hand-order, sightread-color, 4K-to-Arcaea, and 2-finger cleanup."""
@@ -1435,7 +1466,7 @@ class AffPostprocessor:
                 xp, xc = _get_x(prev_nd), _get_x(cur_nd)
                 xl, xr = (xp, xc) if hp == 0 else (xc, xp)
                 same_lane_tap = (
-                    (not self.allow_fast_jacks)
+                    (not self._allow_fast_jacks_at(cur_nd["t"]))
                     and prev_nd["kind"] == "tap"
                     and cur_nd["kind"] == "tap"
                     and prev_nd["obj"].lane == cur_nd["obj"].lane
@@ -1546,8 +1577,9 @@ class AffPostprocessor:
                             return
                 nd["obj"].lane = alt
 
-            if not self.allow_fast_jacks:
+            if not self._allow_fast_jacks_at(stream[0]["t"]):
                 _fix_boundary_jack(0, 1, -1)
+            if not self._allow_fast_jacks_at(stream[m - 1]["t"]):
                 _fix_boundary_jack(m - 1, m - 2, +1)
 
             # 5. Match outgoing single solid arc color to the FREE alternating hand (fixes ~737 combo R-L-R -> RED arc!)
@@ -1916,6 +1948,8 @@ class AffPostprocessor:
 
         def _is_protected(idx: int) -> bool:
             t = nodes[idx][0]
+            if self._preserve_fast_stream_at(t):
+                return True
             if idx > 0 and (t - nodes[idx - 1][0]) <= chord_win:
                 return True
             if idx + 1 < len(nodes) and (nodes[idx + 1][0] - t) <= chord_win:
@@ -2149,9 +2183,10 @@ class AffPostprocessor:
             if is_single_color:
                 cur_col = a0.color
                 pref_col = self._chain_sightread_preferred_color(comp_arcs, taps, holds, arctap_triples, margin)
-                if pref_col is not None and pref_col != cur_col and not self.preserve_cross_hand:
+                preserve_ch_here = self._preserve_cross_hand_at(a0.start_time)
+                if pref_col is not None and pref_col != cur_col and not preserve_ch_here:
                     should_flip = True
-                elif pref_col is None and not from_fast_stream and not self.preserve_cross_hand:
+                elif pref_col is None and not from_fast_stream and not preserve_ch_here:
                     has_accompanying = any(
                         any((a.start_time - 10) <= tp.time < _effective_end(a.start_time, a.end_time, margin) for tp in taps)
                         or any(min(a.end_time, h.end_time) - max(a.start_time, h.start_time) > 30 for h in holds)
@@ -2270,7 +2305,7 @@ class AffPostprocessor:
 
                 sk = _score_comp(False)
                 sf = _score_comp(True)
-                flip_thresh = 5.5 if self.preserve_cross_hand else 2.2
+                flip_thresh = 5.5 if self._preserve_cross_hand_at(t_min) else 2.2
                 if sf > 0.5 and (sf - sk) >= flip_thresh:
                     should_flip = True
 
@@ -2443,7 +2478,7 @@ class AffPostprocessor:
             if taps[i].lane not in (1, 2, 3, 4) or _is_chord_tap(i) or _is_chord_tap(i - 1):
                 continue
             dt = taps[i].time - taps[i - 1].time
-            if self.allow_fast_jacks:
+            if self._allow_fast_jacks_at(taps[i].time):
                 is_fast_jack = (
                     i >= 3
                     and taps[i].lane == taps[i - 1].lane == taps[i - 2].lane == taps[i - 3].lane
@@ -2891,6 +2926,9 @@ def clean_aff_chart(
     arcaeaify_4k_streams: bool = True,
     allow_fast_jacks: bool = False,
     preserve_cross_hand: bool = False,
+    allow_fast_jack_spans: Optional[list[tuple[int, int]]] = None,
+    preserve_cross_hand_spans: Optional[list[tuple[int, int]]] = None,
+    preserve_fast_stream_spans: Optional[list[tuple[int, int]]] = None,
     enforce_two_finger: bool = True,
     max_fingers: int = 2,
     release_margin_ms: int = 15,
@@ -2916,6 +2954,9 @@ def clean_aff_chart(
         arcaeaify_4k_streams=arcaeaify_4k_streams,
         allow_fast_jacks=allow_fast_jacks,
         preserve_cross_hand=preserve_cross_hand,
+        allow_fast_jack_spans=allow_fast_jack_spans,
+        preserve_cross_hand_spans=preserve_cross_hand_spans,
+        preserve_fast_stream_spans=preserve_fast_stream_spans,
         enforce_two_finger=enforce_two_finger,
         max_fingers=max_fingers,
         release_margin_ms=release_margin_ms,
@@ -2950,3 +2991,247 @@ def export_clean_arccreate_chart(
     audio_dst = out_dir / f"base{src_audio.suffix.lower()}"
     shutil.copy2(src_audio, audio_dst)
     return out_dir
+
+
+def _split_playable_items_outside_span(
+    items: list,
+    start_ms: int,
+    end_ms: int,
+) -> tuple[list, Optional[int]]:
+    """Remove playable notes inside [start_ms, end_ms), cleanly splitting crossing holds/arcs at exact boundaries."""
+    kept: list = []
+    first_suffix_t: Optional[int] = None
+
+    def _note_suffix(t: int) -> None:
+        nonlocal first_suffix_t
+        if t >= end_ms and (first_suffix_t is None or t < first_suffix_t):
+            first_suffix_t = t
+
+    for ev in items:
+        if isinstance(ev, TimingGroup):
+            if ev.is_noinput:
+                kept.append(copy.deepcopy(ev))
+            else:
+                sub_kept, sub_suf = _split_playable_items_outside_span(ev.events, start_ms, end_ms)
+                if sub_suf is not None:
+                    _note_suffix(sub_suf)
+                kept.append(TimingGroup(attributes=ev.attributes, events=sub_kept))
+        elif isinstance(ev, TapNote):
+            if ev.time < start_ms:
+                kept.append(copy.deepcopy(ev))
+            elif ev.time >= end_ms:
+                kept.append(copy.deepcopy(ev))
+                _note_suffix(ev.time)
+        elif isinstance(ev, HoldNote):
+            if ev.end_time <= start_ms:
+                kept.append(copy.deepcopy(ev))
+            elif ev.start_time >= end_ms:
+                kept.append(copy.deepcopy(ev))
+                _note_suffix(ev.start_time)
+            else:
+                if ev.start_time < start_ms and (start_ms - ev.start_time) >= 30:
+                    kept.append(HoldNote(start_time=ev.start_time, end_time=start_ms, lane=ev.lane))
+                if ev.end_time > end_ms and (ev.end_time - end_ms) >= 30:
+                    kept.append(HoldNote(start_time=end_ms, end_time=ev.end_time, lane=ev.lane))
+                    _note_suffix(end_ms)
+        elif isinstance(ev, ArcNote):
+            if ev.is_solid:
+                if ev.end_time <= start_ms:
+                    kept.append(copy.deepcopy(ev))
+                elif ev.start_time >= end_ms:
+                    kept.append(copy.deepcopy(ev))
+                    _note_suffix(ev.start_time)
+                else:
+                    if ev.start_time < start_ms and (start_ms - ev.start_time) >= 20:
+                        x0, y0 = evaluate_arc_position(ev, start_ms)
+                        kept.append(
+                            ArcNote(
+                                start_time=ev.start_time,
+                                end_time=start_ms,
+                                x_start=ev.x_start,
+                                x_end=round(float(x0), 2),
+                                easing="s" if ev.easing != "s" else ev.easing,
+                                y_start=ev.y_start,
+                                y_end=round(float(y0), 2),
+                                color=ev.color,
+                                sfx=ev.sfx,
+                                arc_type=ev.arc_type,
+                                smoothness=ev.smoothness,
+                                arctaps=[],
+                            )
+                        )
+                    if ev.end_time > end_ms and (ev.end_time - end_ms) >= 20:
+                        x1, y1 = evaluate_arc_position(ev, end_ms)
+                        kept.append(
+                            ArcNote(
+                                start_time=end_ms,
+                                end_time=ev.end_time,
+                                x_start=round(float(x1), 2),
+                                x_end=ev.x_end,
+                                easing="s" if ev.easing != "s" else ev.easing,
+                                y_start=round(float(y1), 2),
+                                y_end=ev.y_end,
+                                color=ev.color,
+                                sfx=ev.sfx,
+                                arc_type=ev.arc_type,
+                                smoothness=ev.smoothness,
+                                arctaps=[],
+                            )
+                        )
+                        _note_suffix(end_ms)
+            else:
+                # Skyline / trace arc: preserve visual-only traces and arctaps outside [start_ms, end_ms)
+                if not ev.arctaps:
+                    kept.append(copy.deepcopy(ev))
+                else:
+                    pre_ats = [copy.deepcopy(at) for at in ev.arctaps if at.time < start_ms]
+                    suf_ats = [copy.deepcopy(at) for at in ev.arctaps if at.time >= end_ms]
+                    if pre_ats:
+                        c_pre = copy.deepcopy(ev)
+                        c_pre.arctaps = pre_ats
+                        kept.append(c_pre)
+                    if suf_ats:
+                        c_suf = copy.deepcopy(ev)
+                        c_suf.arctaps = suf_ats
+                        kept.append(c_suf)
+                        _note_suffix(min(at.time for at in suf_ats))
+        else:
+            # TimingEvent, CameraEvent, SceneControlEvent, FlickEvent preserved untouched
+            kept.append(copy.deepcopy(ev))
+
+    return kept, first_suffix_t
+
+
+def extract_prefix_subchart(
+    base_chart: AffChart,
+    window_start_ms: int,
+    cutoff_ms: int,
+) -> AffChart:
+    """Extract playable notes inside [window_start_ms, cutoff_ms) from an existing AffChart for inpaint lookback conditioning."""
+    s_ms = max(0, int(window_start_ms))
+    e_ms = max(s_ms, int(cutoff_ms))
+    sub_events: list = [copy.deepcopy(t) for t in base_chart.root_timings()]
+
+    def _collect(items: list) -> None:
+        for ev in items:
+            if isinstance(ev, TimingGroup):
+                if not ev.is_noinput:
+                    _collect(ev.events)
+            elif isinstance(ev, TapNote):
+                if s_ms <= ev.time < e_ms:
+                    sub_events.append(copy.deepcopy(ev))
+            elif isinstance(ev, HoldNote):
+                if ev.end_time > s_ms and ev.start_time < e_ms:
+                    cs = max(s_ms, ev.start_time)
+                    ce = min(e_ms, ev.end_time)
+                    if ce - cs >= 20:
+                        sub_events.append(HoldNote(start_time=cs, end_time=ce, lane=ev.lane))
+            elif isinstance(ev, ArcNote):
+                if ev.is_solid:
+                    if ev.end_time > s_ms and ev.start_time < e_ms:
+                        cs = max(s_ms, ev.start_time)
+                        ce = min(e_ms, ev.end_time)
+                        if ce > cs or (ev.start_time == ev.end_time and s_ms <= ev.start_time < e_ms):
+                            xs, ys = evaluate_arc_position(ev, cs) if cs > ev.start_time else (ev.x_start, ev.y_start)
+                            xe, ye = evaluate_arc_position(ev, ce) if ce < ev.end_time else (ev.x_end, ev.y_end)
+                            sub_events.append(
+                                ArcNote(
+                                    start_time=cs,
+                                    end_time=ce,
+                                    x_start=round(float(xs), 2),
+                                    x_end=round(float(xe), 2),
+                                    easing="s" if (cs > ev.start_time or ce < ev.end_time) else ev.easing,
+                                    y_start=round(float(ys), 2),
+                                    y_end=round(float(ye), 2),
+                                    color=ev.color,
+                                    sfx=ev.sfx,
+                                    arc_type=ev.arc_type,
+                                    smoothness=ev.smoothness,
+                                    arctaps=[],
+                                )
+                            )
+                elif ev.arctaps:
+                    kept_ats = [copy.deepcopy(at) for at in ev.arctaps if s_ms <= at.time < e_ms]
+                    if kept_ats:
+                        c_sky = copy.deepcopy(ev)
+                        c_sky.arctaps = kept_ats
+                        sub_events.append(c_sky)
+
+    _collect(base_chart.events)
+    return AffChart(header=copy.deepcopy(base_chart.header), events=_sort_container_items(sub_events))
+
+
+def splice_inpainted_chart(
+    base_chart: AffChart,
+    infill_chart: AffChart,
+    start_ms: int,
+    end_ms: int,
+    *,
+    seam_guard_ms: int = 20,
+) -> tuple[AffChart, str]:
+    """Splice newly generated infill notes strictly inside [start_ms, end_ms) into base_chart with clean boundary seams."""
+    s_ms = max(0, int(start_ms))
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        raise ValueError(f"inpaint end_ms ({e_ms}) must be > start_ms ({s_ms})")
+
+    kept_events, first_suffix_t = _split_playable_items_outside_span(base_chart.events, s_ms, e_ms)
+    # Guard only against collision with the earliest preserved suffix note at/after end_ms
+    infill_hi = e_ms
+    if first_suffix_t is not None and (first_suffix_t - e_ms) < seam_guard_ms:
+        infill_hi = max(s_ms + 20, first_suffix_t - seam_guard_ms)
+
+    infill_items: list = []
+
+    def _collect_infill(items: list) -> None:
+        for ev in items:
+            if isinstance(ev, TimingGroup):
+                if not ev.is_noinput:
+                    _collect_infill(ev.events)
+            elif isinstance(ev, TapNote):
+                if s_ms <= ev.time < infill_hi:
+                    infill_items.append(copy.deepcopy(ev))
+            elif isinstance(ev, HoldNote):
+                if ev.start_time >= s_ms and ev.start_time < infill_hi:
+                    ce = min(ev.end_time, infill_hi)
+                    if ce - ev.start_time >= 30:
+                        infill_items.append(HoldNote(start_time=ev.start_time, end_time=ce, lane=ev.lane))
+            elif isinstance(ev, ArcNote):
+                if ev.is_solid:
+                    if ev.start_time >= s_ms and ev.start_time < infill_hi:
+                        if ev.end_time <= infill_hi:
+                            infill_items.append(copy.deepcopy(ev))
+                        else:
+                            ce = infill_hi
+                            if ce - ev.start_time >= 20:
+                                xe, ye = evaluate_arc_position(ev, ce)
+                                infill_items.append(
+                                    ArcNote(
+                                        start_time=ev.start_time,
+                                        end_time=ce,
+                                        x_start=ev.x_start,
+                                        x_end=round(float(xe), 2),
+                                        easing="s" if ev.easing != "s" else ev.easing,
+                                        y_start=ev.y_start,
+                                        y_end=round(float(ye), 2),
+                                        color=ev.color,
+                                        sfx=ev.sfx,
+                                        arc_type=ev.arc_type,
+                                        smoothness=ev.smoothness,
+                                        arctaps=[],
+                                    )
+                                )
+                elif ev.arctaps:
+                    valid_ats = [copy.deepcopy(at) for at in ev.arctaps if s_ms <= at.time < infill_hi]
+                    if valid_ats:
+                        c_sky = copy.deepcopy(ev)
+                        c_sky.arctaps = valid_ats
+                        infill_items.append(c_sky)
+
+    _collect_infill(infill_chart.events)
+
+    merged_chart = AffChart(
+        header=copy.deepcopy(base_chart.header),
+        events=_sort_container_items(kept_events + infill_items),
+    )
+    return merged_chart, serialize_aff(merged_chart)
